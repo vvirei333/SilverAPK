@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Silver Shell</string>
+    <string name="notif_channel">Silver VM</string>
+    <string name="notif_title">Silver VM is running</string>
+    <string name="notif_text">Tap to open Silver Shell</string>
+    <string name="status_running">VM running</string>
+    <string name="status_stopped">VM stopped</string>
+    <string name="action_start">Start</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="root_yes">root: yes</string>
+    <string name="root_no">root: no</string>
+    <string name="root_unknown">root: …</string>
+    <string name="root_required">Root (Magisk su) is required to start the VM.</string>
+    <string name="payload">Payload</string>
+    <string name="payload_silver">Silver (VM)</string>
+    <string name="payload_oneios">OneiOS (hosted)</string>
+    <string name="config">Configuration</string>
+    <string name="guest_memory">Guest memory</string>
+    <string name="kernel_image">Kernel Image</string>
+    <string name="sfs_disk">SFS disk (optional)</string>
+    <string name="serial_log">Serial log</string>
+    <string name="log_empty">No output yet. Press Start; the guest serial console appears here.</string>
+    <string name="start_dialog_title">Start Silver VM?</string>
+    <string name="start_dialog_text">This runs crosvm with Gunyah. An unprepared launch previously produced a Qualcomm crashdump. Make sure the crosvm and hugepage setup from DroidVM is available, and that the kernel exists at the path below.</string>
+</resources>
