@@ -1,86 +1,82 @@
-# SilverAPK — Silver Shell (Kotlin / Compose Material 3 Expressive)
+# SilverAPK — WerewolfOS shell for Android
 
-APK front-end for the Y700 VM work: start a Silver guest under
-`crosvm + Gunyah`, watch its serial console, and later show its frames in a
-Surface. The same shell is intended to host the OneiOS `xnuhost` payload.
+Android app that hosts the WerewolfOS project on a rooted ARM64 device: it
+starts the Silver microkernel and the full OS inside a `crosvm + Gunyah` VM,
+downloads verified firmware from GitHub Releases, and collects the host
+device profile that the kernel and OS need.
 
-## What it does today
+No partition is written. Android keeps running; the guest lives in RAM.
 
-- Material 3 Expressive UI (`MaterialExpressiveTheme`, dynamic colour,
-  `LargeFlexibleTopAppBar`, segmented payload picker, memory slider).
-- Root probe (`su -c id`) and a foreground service.
-- Extracts `assets/run-silver-vm.sh` and runs it with `su`:
-  `CONFIRM=1 SILVER_DIR=… MEM_MB=… KERNEL=… sh run-silver-vm.sh --run`.
-- Streams the guest serial output into the in-app log (and therefore adb/logcat).
-- Start requires a confirmation dialog because an unprepared Gunyah launch
-  previously produced a Qualcomm crashdump.
-- Stop kills the crosvm process (`pkill -f 'crosvm.*silver'`).
+## Features
 
-It does **not** write a partition and does not replace Android.
-
-## Supported configuration
-
-| | Minimum | Recommended |
-|---|---|---|
-| Device | ARM64 Android device with `/dev/gunyah` (VM path) | Lenovo Y700 Gen 3, TB321FU / SM8650 |
-| Android | **14 (API 34)** — required by the `specialUse` foreground service | 16 (API 36), the tested unit |
-| Firmware / ROM | stock or Treble ROM, unlocked bootloader, root | stock ZUXOS 1.5.10.184 |
-| Root | Magisk / KernelSU `su` | Magisk |
-| RAM | 6 GB | 8-12 GB |
-| Free storage | 3 GB | 4+ GB (SFS image + kernel) |
-| Hypervisor | `/dev/gunyah` for the VM payload | SM8650 with 2 MiB mTHP and `prepare-lend-mthp-mode single` |
-| crosvm | DroidVM's Gunyah-enabled crosvm (prototype) | bundled crosvm in a later version |
-| Kernel | 6.1 GKI or newer headers for Gunyah | 6.1.124 (the tested unit) |
-
-A custom ROM is **not** required for the APK path: Android keeps running and
-the guest is a Gunyah VM. A custom ROM only becomes relevant for a bare-metal
-Silver port. The OneiOS hosted payload needs Android 12+ Treble and root, but
-no hypervisor.
+- **Boot menu** — Silver kernel, Silver + toolbox, WerewolfOS (SFS, Linux ABI,
+  Denial) and the hosted XNU / OneiOS payload.
+- **Gunyah runner** — a foreground root service starts the staged crosvm with
+  `--hypervisor gunyah`, hugepages and the documented `prepare-lend-mthp`
+  preparation. Serial output is streamed into the app and can be exported.
+- **Firmware manager** — fetches `manifest.json` from GitHub Releases, checks
+  SHA-256 and size, and installs images under
+  `Android/data/dev.silver.shell/files/firmware/`.
+- **Device profile** — after an explicit first-launch consent, collects SoC,
+  kernel, memory map, live FDT, PCI/platform devices, interrupts, kernel
+  classes and GPU info. Stored locally, shareable as JSON, deletable at any
+  time (deleting also forgets consent).
+- **GPU pack** — detects the Adreno model and stages a verified `gpu.json`
+  pack for future guest rendering.
+- **Material 3 Expressive** UI; technical paths stay under Advanced.
 
 ## Requirements
 
-- Y700 (TB321FU, SM8650), Android 16, Magisk root.
-- DroidVM installed: its Gunyah-enabled crosvm is used at
-  `/data/data/cn.classfun.droidvm/usr/bin/crosvm` with the app's libraries.
-  (The stock AVF crosvm in `/apex/com.android.virt` is not a general VMM here.)
-- A guest kernel pushed to the tablet, e.g.
+| | |
+|---|---|
+| Device | ARM64 Android with `/dev/gunyah` (VM path) |
+| Android | 14+ (API 34), tested on 16 / API 36 |
+| Root | Magisk / KernelSU `su` |
+| Hypervisor | Qualcomm Gunyah, kernel 6.1+ |
+| crosvm | staged under `/data/local/tmp/silver/usr` |
 
-  ```sh
-  adb push Image /data/local/tmp/silver/silver.img
-  ```
-
-- The SFS disk is optional until the block milestone.
+Root is required for the VM path. The device profile only runs after the
+first-launch warning; no account, IMEI or serial number is read.
 
 ## Build
 
-Normal Android Studio project (AGP 8.13, Kotlin 2.2, compileSdk 36, Compose
-BOM 2026.12.00, Material3 1.5.0).
-
 ```sh
+export JAVA_HOME=/path/to/jdk-21
+export ANDROID_HOME=/path/to/android-sdk   # compileSdk 37.1, build-tools 37
 ./gradlew :app:assembleDebug
 ```
 
-The wrapper is committed. Set `sdk.dir` in `local.properties` (or
-`ANDROID_HOME`) to an SDK with platform 36 and build-tools 36. If your
-installed versions differ, adjust `gradle/libs.versions.toml`.
+APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Google / Material 3 guidance
+Versions: AGP 9.3.1, Gradle 9.5.1, Kotlin 2.2.20, Compose BOM 2026.12.00,
+Material3 1.5.0.
 
-- Edge-to-edge (`enableEdgeToEdge`) with `Scaffold` insets and IME padding.
-- Material 3 **Expressive**: `MaterialExpressiveTheme`, `MotionScheme.expressive()`,
-  dynamic colour on Android 12+, `expressiveLightColorScheme()` otherwise,
-  `LargeFlexibleTopAppBar` with a subtitle, segmented payload picker.
-- Adaptive monochrome icon, predictive back (`enableOnBackInvokedCallback`),
-  runtime `POST_NOTIFICATIONS` request, foreground-service type
-  `specialUse`, accessible labels on icons and 48 dp touch targets.
-- All user-facing strings live in `strings.xml`.
+## Release payloads
 
-## Limits
+Two manifests are expected on the latest GitHub Release:
 
-- The VM is only as safe as the crosvm/hugepage setup. Do not start it from a
-  bare `su` shell; the APK service exists to wrap it.
-- The kernel must be linked for the crosvm/Gunyah guest map (see
-  `../platforms/legion-y700-kirby/docs/14-APK-VM.md`). The QEMU image is not
-  automatically valid here.
-- OneiOS is a second payload (hosted XNU, no Gunyah) and is not wired yet.
-- The UI is a shell: display/input/virtio-gpu come after the console boot.
+- `manifest.json` — kernel/OS images (`firmware/README.md`)
+- `gpu.json` — Adreno GPU pack (`firmware/gpu.example.json`)
+
+Both are verified before use. Until a release exists the app reports the HTTP
+error and stages nothing.
+
+## Safety
+
+Gunyah is sensitive to repeated or unprepared launches. The runner refuses a
+second crosvm, refuses the unsafe FDT dump path and defaults to 512 MB. A
+failed launch can end in a firmware crashdump; Android and the partitions are
+not modified by the app, but save your work first.
+
+## Layout
+
+```
+app/src/main/java/dev/silver/shell/   UI, service, runner, profile, firmware
+app/src/main/assets/run-silver-vm.sh  on-device VM contract
+firmware/                             manifest schema and examples
+.github/workflows/release.yml         tag build + APK upload
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
