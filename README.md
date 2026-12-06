@@ -1,4 +1,4 @@
-# Silver Shell — Kotlin / Compose Material 3 Expressive
+# SilverAPK — Silver Shell (Kotlin / Compose Material 3 Expressive)
 
 APK front-end for the Y700 VM work: start a Silver guest under
 `crosvm + Gunyah`, watch its serial console, and later show its frames in a
@@ -34,18 +34,16 @@ It does **not** write a partition and does not replace Android.
 
 ## Build
 
-The project is a normal Android Studio project (AGP 8.13, Kotlin 2.2,
-compileSdk 36, Compose BOM 2026.12.00, Material3 1.5.0). Open the folder in
-Android Studio, or use a local Gradle 8.13+:
+Normal Android Studio project (AGP 8.13, Kotlin 2.2, compileSdk 36, Compose
+BOM 2026.12.00, Material3 1.5.0).
 
 ```sh
-cd apps/silver-shell
-gradle :app:assembleDebug
+./gradlew :app:assembleDebug
 ```
 
-No Gradle wrapper is committed because it is a binary; Android Studio will
-generate/use its own. If your installed SDK/AGP differs, adjust
-`gradle/libs.versions.toml`.
+The wrapper is committed. Set `sdk.dir` in `local.properties` (or
+`ANDROID_HOME`) to an SDK with platform 36 and build-tools 36. If your
+installed versions differ, adjust `gradle/libs.versions.toml`.
 
 ## Google / Material 3 guidance
 
