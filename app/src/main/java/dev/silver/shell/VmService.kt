@@ -29,7 +29,7 @@ class VmService : Service() {
         }
 
         val config = VmConfig(
-            memoryMb = intent?.getIntExtra(EXTRA_MEMORY, 1024) ?: 1024,
+            memoryMb = intent?.getIntExtra(EXTRA_MEMORY, 512) ?: 512,
             kernel = intent?.getStringExtra(EXTRA_KERNEL) ?: "/data/local/tmp/silver/silver.img",
             disk = intent?.getStringExtra(EXTRA_DISK).orEmpty(),
         )

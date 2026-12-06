@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Silver Shell</string>
-    <string name="notif_channel">Silver VM</string>
-    <string name="notif_title">Silver VM is running</string>
-    <string name="notif_text">Tap to open Silver Shell</string>
+    <string name="app_name">WerewolfOS</string>
+    <string name="notif_channel">WerewolfOS VM</string>
+    <string name="notif_title">WerewolfOS VM is running</string>
+    <string name="notif_text">Tap to open WerewolfOS</string>
     <string name="status_running">VM running</string>
     <string name="status_stopped">VM stopped</string>
     <string name="action_start">Start</string>
@@ -14,15 +14,38 @@
     <string name="root_no">root: no</string>
     <string name="root_unknown">root: …</string>
     <string name="root_required">Root (Magisk su) is required to start the VM.</string>
-    <string name="payload">Payload</string>
-    <string name="payload_silver">Silver (VM)</string>
-    <string name="payload_oneios">OneiOS (hosted)</string>
+    <string name="boot_menu">Boot menu</string>
+    <string name="payload_kernel_title">Silver kernel</string>
+    <string name="payload_kernel_desc">Microkernel only: MMU, scheduler, console. No disk.</string>
+    <string name="payload_toolbox_title">Silver + toolbox</string>
+    <string name="payload_toolbox_desc">Kernel with the small toolbox image (planned).</string>
+    <string name="payload_os_title">WerewolfOS</string>
+    <string name="payload_os_desc">Full OS: SFS, Linux ABI, Denial.</string>
+    <string name="payload_xnu_title">XNU / iOS (hosted)</string>
+    <string name="payload_xnu_desc">OneiOS xnuhost as a Linux process; no Gunyah. Next phase.</string>
+    <string name="action_export">Export</string>
+    <string name="preflight">Preflight</string>
+    <string name="preflight_ok">ok</string>
+    <string name="preflight_fail">FAIL</string>
+    <string name="advanced">Advanced</string>
+    <string name="action_show">Show</string>
+    <string name="action_hide">Hide</string>
+    <string name="action_grant_root">Grant root</string>
+    <string name="root_hint">Root is required. Tap Grant root and approve the Magisk prompt.</string>
+    <string name="vm_mode">virtio-pci · serial log</string>
+    <string name="no_hypervisor">no hypervisor</string>
+    <string name="firmware">Firmware</string>
+    <string name="firmware_desc">Downloads images from GitHub releases and verifies SHA-256.</string>
+    <string name="action_download_update">Download / update</string>
+    <string name="firmware_idle">Not installed</string>
+    <string name="firmware_ready">Ready</string>
+    <string name="firmware_failed">Failed: %1$s</string>
     <string name="config">Configuration</string>
     <string name="guest_memory">Guest memory</string>
     <string name="kernel_image">Kernel Image</string>
     <string name="sfs_disk">SFS disk (optional)</string>
     <string name="serial_log">Serial log</string>
     <string name="log_empty">No output yet. Press Start; the guest serial console appears here.</string>
-    <string name="start_dialog_title">Start Silver VM?</string>
+    <string name="start_dialog_title">Start VM?</string>
     <string name="start_dialog_text">This runs crosvm with Gunyah. An unprepared launch previously produced a Qualcomm crashdump. Make sure the crosvm and hugepage setup from DroidVM is available, and that the kernel exists at the path below.</string>
 </resources>

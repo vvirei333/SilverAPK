@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Warning
@@ -42,12 +45,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -58,6 +60,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +69,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -109,12 +113,16 @@ fun ShellScreen() {
         }
     }
 
-    var memoryMb by rememberSaveable { mutableIntStateOf(1024) }
+    var memoryMb by rememberSaveable { mutableIntStateOf(512) }
     var kernel by rememberSaveable { mutableStateOf("/data/local/tmp/silver/silver.img") }
     var disk by rememberSaveable { mutableStateOf("") }
     var payload by rememberSaveable { mutableIntStateOf(0) }
     var root by remember { mutableStateOf<Boolean?>(null) }
     var showConfirm by remember { mutableStateOf(false) }
+    var preflight by remember { mutableStateOf<List<PreflightItem>>(emptyList()) }
+    var firmwareBusy by remember { mutableStateOf(false) }
+    var firmwareProgress by remember { mutableFloatStateOf(0f) }
+    var firmwareStatus by remember { mutableStateOf<String?>(null) }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val logState = rememberLazyListState()
@@ -122,6 +130,14 @@ fun ShellScreen() {
     LaunchedEffect(Unit) {
         root = withContext(Dispatchers.IO) { VmController.rootAvailable() }
     }
+    LaunchedEffect(payload, kernel) {
+        preflight = withContext(Dispatchers.IO) { Preflight.check(kernel) }
+    }
+    val payloadName = stringResource(Payload.entries[payload].titleRes)
+    val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+    val hypervisor = preflight.firstOrNull { it.label == "Hypervisor" }
+        ?.detail?.substringBefore(" (") ?: "VM"
     LaunchedEffect(log.size) {
         if (log.isNotEmpty()) logState.animateScrollToItem(log.lastIndex)
     }
@@ -131,8 +147,8 @@ fun ShellScreen() {
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("Silver Shell") },
-                subtitle = { Text("Y700 · Gunyah / crosvm") },
+                title = { Text("WerewolfOS") },
+                subtitle = { Text("$deviceName · $hypervisor / crosvm") },
                 scrollBehavior = scrollBehavior,
             )
         },
@@ -149,10 +165,17 @@ fun ShellScreen() {
                 StatusCard(
                     running = running,
                     root = root,
+                    device = deviceName,
+                    hypervisor = hypervisor,
+                    onGrantRoot = {
+                        scope.launch {
+                            root = withContext(Dispatchers.IO) { VmController.rootAvailable() }
+                        }
+                    },
                     onStart = {
                         when {
-                            payload == 1 -> scope.launch {
-                                snackbar.showSnackbar("OneiOS hosted payload — next phase")
+                            payload == Payload.Xnu.ordinal -> scope.launch {
+                                snackbar.showSnackbar("XNU / iOS hosted payload — next phase")
                             }
                             root != true -> scope.launch {
                                 snackbar.showSnackbar("Root (Magisk su) is required")
@@ -171,8 +194,54 @@ fun ShellScreen() {
                 )
             }
             item {
-                PayloadCard(selected = payload, onSelect = { payload = it })
+                BootMenuCard(
+                    selected = payload,
+                    onSelect = { index ->
+                        payload = index
+                        val chosen = Payload.entries[index]
+                        if (chosen.kernel.isNotEmpty()) kernel = chosen.kernel
+                        disk = chosen.disk
+                    },
+                )
             }
+            item {
+                FirmwareCard(
+                    busy = firmwareBusy,
+                    progress = firmwareProgress,
+                    status = firmwareStatus,
+                    onInstall = {
+                        if (payload == Payload.Xnu.ordinal) {
+                            firmwareStatus = "No XNU firmware yet"
+                        } else {
+                            scope.launch {
+                                firmwareBusy = true
+                                firmwareProgress = 0f
+                                firmwareStatus = "Checking GitHub releases…"
+                                try {
+                                    val (image, sfs) = withContext(Dispatchers.IO) {
+                                        FirmwareRepository.install(
+                                            context,
+                                            BuildConfig.FIRMWARE_MANIFEST_URL,
+                                            Payload.entries[payload].id,
+                                        ) { progress, name ->
+                                            firmwareProgress = progress
+                                            firmwareStatus = name
+                                        }
+                                    }
+                                    kernel = image.absolutePath
+                                    disk = sfs?.absolutePath ?: ""
+                                    firmwareStatus = "Installed ${image.name}"
+                                } catch (throwable: Throwable) {
+                                    firmwareStatus = "Failed: ${throwable.message ?: "unknown error"}"
+                                } finally {
+                                    firmwareBusy = false
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            item { PreflightCard(preflight) }
             item {
                 ConfigCard(
                     memoryMb = memoryMb,
@@ -188,6 +257,17 @@ fun ShellScreen() {
                     log = log,
                     state = logState,
                     onClear = { VmState.clear() },
+                    onExport = {
+                        val file = LogExporter.write(
+                            context,
+                            log,
+                            VmConfig(memoryMb = memoryMb, kernel = kernel, disk = disk),
+                            payloadName,
+                            preflight,
+                        )
+                        LogExporter.share(context, file)
+                        scope.launch { snackbar.showSnackbar("Log: ${file.name}") }
+                    },
                 )
             }
             item { Spacer(Modifier.height(24.dp)) }
@@ -220,7 +300,15 @@ fun ShellScreen() {
 }
 
 @Composable
-private fun StatusCard(running: Boolean, root: Boolean?, onStart: () -> Unit, onStop: () -> Unit) {
+private fun StatusCard(
+    running: Boolean,
+    root: Boolean?,
+    device: String,
+    hypervisor: String,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onGrantRoot: () -> Unit,
+) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -240,8 +328,13 @@ private fun StatusCard(running: Boolean, root: Boolean?, onStart: () -> Unit, on
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "Silver guest · virtio-pci · serial log",
+                        "$device · $hypervisor",
                         style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        stringResource(R.string.vm_mode),
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -287,16 +380,19 @@ private fun StatusCard(running: Boolean, root: Boolean?, onStart: () -> Unit, on
             }
             if (root == false) {
                 Text(
-                    stringResource(R.string.root_required),
+                    stringResource(R.string.root_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
+                TextButton(onClick = onGrantRoot) {
+                    Text(stringResource(R.string.action_grant_root))
+                }
             }
 
             HorizontalDivider()
             Text(
-                "Gunyah is the only hypervisor on this tablet. crosvm is borrowed " +
-                    "from DroidVM; no partition is written and Android stays the host.",
+                "Runs a local VM on top of Android. No partition is written; " +
+                    "the guest uses virtio devices provided by the host.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -304,34 +400,113 @@ private fun StatusCard(running: Boolean, root: Boolean?, onStart: () -> Unit, on
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PayloadCard(selected: Int, onSelect: (Int) -> Unit) {
+private fun BootMenuCard(selected: Int, onSelect: (Int) -> Unit) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                stringResource(R.string.boot_menu),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Payload.entries.forEachIndexed { index, payload ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onSelect(index) }
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = selected == index, onClick = null)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            stringResource(payload.titleRes),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            stringResource(payload.descRes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FirmwareCard(
+    busy: Boolean,
+    progress: Float,
+    status: String?,
+    onInstall: () -> Unit,
+) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.payload), style = MaterialTheme.typography.titleMedium)
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = selected == 0,
-                    onClick = { onSelect(0) },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2),
-                ) { Text(stringResource(R.string.payload_silver)) }
-                SegmentedButton(
-                    selected = selected == 1,
-                    onClick = { onSelect(1) },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2),
-                ) { Text(stringResource(R.string.payload_oneios)) }
-            }
+            Text(stringResource(R.string.firmware), style = MaterialTheme.typography.titleMedium)
             Text(
-                if (selected == 0) {
-                    "Silver microkernel + SFS + Denial as a Gunyah guest."
-                } else {
-                    "Hosted XNU as a Linux process — no hypervisor. Next phase; " +
-                        "needs the OneiOS Treble profile for this tablet."
-                },
+                stringResource(R.string.firmware_desc),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (busy) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Text(
+                status ?: stringResource(R.string.firmware_idle),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+            )
+            Button(onClick = onInstall, enabled = !busy) {
+                Icon(Icons.Rounded.Download, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.action_download_update))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreflightCard(items: List<PreflightItem>) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                stringResource(R.string.preflight),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            items.forEach { item ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .background(
+                                if (item.ok) Color(0xFF41D07B) else MaterialTheme.colorScheme.error,
+                                CircleShape,
+                            ),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        item.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.width(110.dp),
+                    )
+                    Text(
+                        item.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
@@ -345,9 +520,24 @@ private fun ConfigCard(
     disk: String,
     onDisk: (String) -> Unit,
 ) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.config), style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.advanced), style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(stringResource(if (expanded) R.string.action_hide else R.string.action_show))
+                }
+            }
+            if (!expanded) {
+                Text(
+                    "$memoryMb MB · $kernel",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                return@Column
+            }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(stringResource(R.string.guest_memory), style = MaterialTheme.typography.bodyMedium)
@@ -395,12 +585,18 @@ private fun LogCard(
     log: List<String>,
     state: androidx.compose.foundation.lazy.LazyListState,
     onClear: () -> Unit,
+    onExport: () -> Unit,
 ) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.serial_log), style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.weight(1f))
+                TextButton(onClick = onExport) {
+                    Icon(Icons.Rounded.Share, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_export))
+                }
                 TextButton(onClick = onClear) {
                     Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
                     Spacer(Modifier.width(6.dp))

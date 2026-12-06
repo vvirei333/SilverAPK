@@ -11,7 +11,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class VmConfig(
-    val memoryMb: Int = 1024,
+    val memoryMb: Int = 512,
     val kernel: String = "/data/local/tmp/silver/silver.img",
     val disk: String = "",
     val workDir: String = "/data/local/tmp/silver",
@@ -34,13 +34,18 @@ object VmController {
     private var process: Process? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private fun suBinary(): String =
+        listOf("/debug_ramdisk/su", "/system/bin/su", "/system/xbin/su")
+            .firstOrNull { File(it).exists() }
+            ?: "su"
+
     fun start(context: Context, config: VmConfig) {
         if (process?.isAlive == true) return
         VmState.clear()
         VmState.running.value = true
         scope.launch {
             try {
-                val script = installScript(context)
+                val script = installScript(context, config.workDir)
                 File(config.workDir).mkdirs()
                 val command = buildString {
                     append("cd ").append(config.workDir).append(" && ")
@@ -54,7 +59,7 @@ object VmController {
                     append("sh ").append(script.absolutePath).append(" --run")
                 }
                 VmState.append("\$ su -c \"$command\"")
-                val builder = ProcessBuilder("su", "-c", command)
+                val builder = ProcessBuilder(suBinary(), "-c", command)
                 builder.redirectErrorStream(true)
                 val started = builder.start()
                 process = started
@@ -79,7 +84,7 @@ object VmController {
         }
         scope.launch {
             runCatching {
-                ProcessBuilder("su", "-c", "pkill -f 'crosvm.*silver'")
+                ProcessBuilder(suBinary(), "-c", "pkill -f 'crosvm.*silver'")
                     .redirectErrorStream(true)
                     .start()
                     .waitFor(3, TimeUnit.SECONDS)
@@ -88,18 +93,115 @@ object VmController {
     }
 
     fun rootAvailable(): Boolean = runCatching {
-        val probe = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
-        val finished = probe.waitFor(3, TimeUnit.SECONDS)
+        val probe = ProcessBuilder(suBinary(), "-c", "id").redirectErrorStream(true).start()
+        val finished = probe.waitFor(10, TimeUnit.SECONDS)
         val text = probe.inputStream.bufferedReader().readText()
         finished && text.contains("uid=0")
     }.getOrDefault(false)
 
-    private fun installScript(context: Context): File {
-        val target = File(context.filesDir, "run-silver-vm.sh")
+    fun rootFileExists(path: String): Boolean = runCatching {
+        val probe = ProcessBuilder(suBinary(), "-c", "test -e '$path' && echo yes")
+            .redirectErrorStream(true)
+            .start()
+        val finished = probe.waitFor(5, TimeUnit.SECONDS)
+        val text = probe.inputStream.bufferedReader().readText()
+        finished && text.contains("yes")
+    }.getOrDefault(false)
+
+    private fun installScript(context: Context, workDir: String): File {
+        // App-private files are not readable even for root on this firmware, so
+        // the runner is streamed to a shared, root-executable location.
+        val target = File(workDir, "run-silver-vm.sh")
+        val installer = ProcessBuilder(
+            suBinary(),
+            "-c",
+            "mkdir -p '$workDir' && cat > '${target.absolutePath}' && chmod 755 '${target.absolutePath}'",
+        ).redirectErrorStream(true).start()
         context.assets.open("run-silver-vm.sh").use { input ->
-            target.outputStream().use { output -> input.copyTo(output) }
+            installer.outputStream.use { output -> input.copyTo(output) }
         }
-        target.setExecutable(true, false)
+        val output = installer.inputStream.bufferedReader().readText()
+        installer.waitFor()
+        if (!output.isBlank()) VmState.append(output.trim())
         return target
+    }
+}
+
+enum class Payload(
+    val id: String,
+    val titleRes: Int,
+    val descRes: Int,
+    val kernel: String,
+    val disk: String = "",
+) {
+    Kernel(
+        "kernel",
+        R.string.payload_kernel_title,
+        R.string.payload_kernel_desc,
+        "/data/local/tmp/silver/silver.img",
+    ),
+    Toolbox(
+        "toolbox",
+        R.string.payload_toolbox_title,
+        R.string.payload_toolbox_desc,
+        "/data/local/tmp/silver/silver-toolbox.img",
+    ),
+    Os(
+        "os",
+        R.string.payload_os_title,
+        R.string.payload_os_desc,
+        "/data/local/tmp/silver/silver-os.img",
+        "/data/local/tmp/silver/silver-sfs.img",
+    ),
+    Xnu(
+        "xnu",
+        R.string.payload_xnu_title,
+        R.string.payload_xnu_desc,
+        "",
+    ),
+}
+
+data class PreflightItem(val label: String, val ok: Boolean, val detail: String)
+
+object Preflight {
+    fun check(kernel: String): List<PreflightItem> {
+        val gunyah = File("/dev/gunyah").exists()
+        val kvm = File("/dev/kvm").exists()
+        val hypervisor = when {
+            gunyah -> "Gunyah (/dev/gunyah)"
+            kvm -> "KVM (/dev/kvm)"
+            else -> "none"
+        }
+        val droidvm = VmController.rootFileExists("/data/data/cn.classfun.droidvm/usr/bin/crosvm")
+        val avf = VmController.rootFileExists("/apex/com.android.virt/bin/crosvm")
+        val crosvm = when {
+            droidvm -> "DroidVM"
+            avf -> "AVF"
+            else -> "missing"
+        }
+        val gunyahShare = VmController.rootFileExists("/dev/gunyah_share")
+        val device = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+        val soc = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            android.os.Build.SOC_MODEL
+        } else {
+            ""
+        }
+        return listOf(
+            PreflightItem("Device", true, "$device · $soc"),
+            PreflightItem(
+                "Android",
+                android.os.Build.VERSION.SDK_INT >= 34,
+                "API ${android.os.Build.VERSION.SDK_INT}",
+            ),
+            PreflightItem("Root", VmController.rootAvailable(), "Magisk su"),
+            PreflightItem("Hypervisor", gunyah || kvm, hypervisor),
+            PreflightItem(
+                "Gunyah share",
+                gunyahShare,
+                if (gunyahShare) "/dev/gunyah_share" else "not loaded",
+            ),
+            PreflightItem("crosvm", droidvm || avf, crosvm),
+            PreflightItem("Kernel", VmController.rootFileExists(kernel), kernel),
+        )
     }
 }

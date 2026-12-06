@@ -1,0 +1,38 @@
+{
+  "version": "0.1.0",
+  "payloads": [
+    {
+      "id": "kernel",
+      "kernel": {
+        "file": "silver-kernel.img",
+        "url": "https://github.com/vvirei333/SilverAPK/releases/download/v0.1.0/silver-kernel.img",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 3207896
+      }
+    },
+    {
+      "id": "toolbox",
+      "kernel": {
+        "file": "silver-toolbox.img",
+        "url": "https://github.com/vvirei333/SilverAPK/releases/download/v0.1.0/silver-toolbox.img",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 3207896
+      }
+    },
+    {
+      "id": "os",
+      "kernel": {
+        "file": "silver-os.img",
+        "url": "https://github.com/vvirei333/SilverAPK/releases/download/v0.1.0/silver-os.img",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 3207896
+      },
+      "disk": {
+        "file": "silver-sfs.img",
+        "url": "https://github.com/vvirei333/SilverAPK/releases/download/v0.1.0/silver-sfs.img",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 2147483648
+      }
+    }
+  ]
+}

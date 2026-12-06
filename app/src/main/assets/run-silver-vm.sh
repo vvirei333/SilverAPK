@@ -19,7 +19,7 @@
 #   SILVER_DIR    kernel/dtb/log dir (default /data/local/tmp/silver)
 #   KERNEL        arm64 Image (default $SILVER_DIR/silver.img)
 #   DISK          optional raw disk image (SFS), attached as virtio-blk
-#   MEM_MB        guest RAM in MiB (default 1024)
+#   MEM_MB        guest RAM in MiB (default 512; 1024 can exhaust the host)
 #   HYPERVISOR    crosvm hypervisor backend (default gunyah)
 #   CONFIRM       must be 1 for --run
 #
@@ -28,18 +28,41 @@
 set -eu
 
 DROIDVM=${DROIDVM:-/data/data/cn.classfun.droidvm}
-CROSVM=${CROSVM:-$DROIDVM/usr/bin/crosvm}
-CROSVM_LIBS=${CROSVM_LIBS:-$DROIDVM/usr/lib:$DROIDVM/lib}
 SILVER_DIR=${SILVER_DIR:-/data/local/tmp/silver}
+# Prefer the runtime that the APK stages under SILVER_DIR (world-readable, so
+# an app-launched root shell can use it). Fall back to DroidVM's copy.
+if [ -e "$SILVER_DIR/usr/bin/crosvm" ]; then
+    CROSVM=${CROSVM:-$SILVER_DIR/usr/bin/crosvm}
+    CROSVM_LIBS=${CROSVM_LIBS:-$SILVER_DIR/usr/lib}
+else
+    CROSVM=${CROSVM:-$DROIDVM/usr/bin/crosvm}
+    CROSVM_LIBS=${CROSVM_LIBS:-$DROIDVM/usr/lib:$DROIDVM/lib}
+fi
 KERNEL=${KERNEL:-$SILVER_DIR/silver.img}
 DISK=${DISK:-}
-MEM_MB=${MEM_MB:-1024}
+MEM_MB=${MEM_MB:-512}
 HYPERVISOR=${HYPERVISOR:-gunyah}
 LOG=${LOG:-$SILVER_DIR/vm.log}
 MODE=${1:---dry-run}
 
-if [ ! -x "$CROSVM" ]; then
+# Android 6.1 Gunyah needs /dev/gunyah_share for GH_SHARE_BLOB; without it
+# crosvm fails right after GH_VM_START with ENOENT. Load the staged module.
+if [ ! -e /dev/gunyah_share ] && [ -d "$SILVER_DIR/modules" ]; then
+    for ko in "$SILVER_DIR"/modules/*.ko; do
+        [ -e "$ko" ] || continue
+        insmod "$ko" 2>/dev/null || true
+    done
+fi
+# Gunyah counts lent memory against RLIMIT_MEMLOCK (Android default is 64 KB).
+ulimit -l unlimited 2>/dev/null || ulimit -l 8388608 2>/dev/null || true
+export DROIDVM_SHIM_PARCEL_MB=${DROIDVM_SHIM_PARCEL_MB:-512}
+
+# App-launched root shells here lose capability sets, so `test -x` and even
+# stat() on other apps' 0700 data dirs can fail while the file is still
+# readable/executable. Check existence only and report the real error below.
+if [ ! -e "$CROSVM" ]; then
     echo "silver-vm: crosvm not found at $CROSVM" >&2
+    echo "silver-vm: set CROSVM=/path/to/crosvm to override" >&2
     exit 1
 fi
 if [ ! -r "$KERNEL" ]; then
