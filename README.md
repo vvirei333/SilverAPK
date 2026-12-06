@@ -68,6 +68,22 @@ second crosvm, refuses the unsafe FDT dump path and defaults to 512 MB. A
 failed launch can end in a firmware crashdump; Android and the partitions are
 not modified by the app, but save your work first.
 
+## Status (2026-12-07)
+
+- The Silver kernel reaches `kernel_main` and its early console inside the
+  Gunyah VM (NS16550A at `0x3f8`, generic FDT probe, GICv3 from the live tree).
+- Remaining blocker: the FDT at `0x80200000` is outside the shared RAM window
+  and reads are flaky; virtio-pci/ITS and virtio-blk come after that.
+- Device profile and Adreno pack staging are implemented; no GPU pack release
+  has been published yet.
+
+## Related repositories
+
+- [WerewolfOS](https://github.com/vvirei333/WerewolfOS) — distribution, board
+  data and RAM-only boot images.
+- [Silver-microkernel](https://github.com/vvirei333/Silver-microkernel) —
+  the kernel itself (git submodule of the distribution).
+
 ## Layout
 
 ```
