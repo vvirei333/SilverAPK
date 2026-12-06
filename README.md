@@ -18,6 +18,25 @@ Surface. The same shell is intended to host the OneiOS `xnuhost` payload.
 
 It does **not** write a partition and does not replace Android.
 
+## Supported configuration
+
+| | Minimum | Recommended |
+|---|---|---|
+| Device | ARM64 Android device with `/dev/gunyah` (VM path) | Lenovo Y700 Gen 3, TB321FU / SM8650 |
+| Android | **14 (API 34)** — required by the `specialUse` foreground service | 16 (API 36), the tested unit |
+| Firmware / ROM | stock or Treble ROM, unlocked bootloader, root | stock ZUXOS 1.5.10.184 |
+| Root | Magisk / KernelSU `su` | Magisk |
+| RAM | 6 GB | 8-12 GB |
+| Free storage | 3 GB | 4+ GB (SFS image + kernel) |
+| Hypervisor | `/dev/gunyah` for the VM payload | SM8650 with 2 MiB mTHP and `prepare-lend-mthp-mode single` |
+| crosvm | DroidVM's Gunyah-enabled crosvm (prototype) | bundled crosvm in a later version |
+| Kernel | 6.1 GKI or newer headers for Gunyah | 6.1.124 (the tested unit) |
+
+A custom ROM is **not** required for the APK path: Android keeps running and
+the guest is a Gunyah VM. A custom ROM only becomes relevant for a bare-metal
+Silver port. The OneiOS hosted payload needs Android 12+ Treble and root, but
+no hypervisor.
+
 ## Requirements
 
 - Y700 (TB321FU, SM8650), Android 16, Magisk root.
