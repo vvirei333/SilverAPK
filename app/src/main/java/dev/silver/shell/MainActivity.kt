@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
@@ -123,12 +124,43 @@ fun ShellScreen() {
     var firmwareBusy by remember { mutableStateOf(false) }
     var firmwareProgress by remember { mutableFloatStateOf(0f) }
     var firmwareStatus by remember { mutableStateOf<String?>(null) }
+    var profileAt by remember { mutableStateOf(DeviceProfile.collectedAt(context)) }
+    var profileBusy by remember { mutableStateOf(false) }
+    var showProfileConsent by rememberSaveable {
+        mutableStateOf(!DeviceProfile.consented(context))
+    }
+    var showProfileDelete by remember { mutableStateOf(false) }
+    var gpuInfo by remember { mutableStateOf<GpuInfo?>(null) }
+    var gpuVersion by remember { mutableStateOf(GpuRepository.installedVersion(context)) }
+    var gpuBusy by remember { mutableStateOf(false) }
+    var gpuProgress by remember { mutableFloatStateOf(0f) }
+    var gpuStatus by remember { mutableStateOf<String?>(null) }
+
+    val collectProfile: () -> Unit = {
+        if (root != true) {
+            scope.launch { snackbar.showSnackbar("Root (Magisk su) is required") }
+        } else {
+            scope.launch {
+                profileBusy = true
+                try {
+                    withContext(Dispatchers.IO) { DeviceProfile.collect(context) }
+                    profileAt = DeviceProfile.collectedAt(context)
+                    snackbar.showSnackbar("Device profile saved")
+                } catch (throwable: Throwable) {
+                    snackbar.showSnackbar("Profile failed: ${throwable.message ?: "unknown error"}")
+                } finally {
+                    profileBusy = false
+                }
+            }
+        }
+    }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val logState = rememberLazyListState()
 
     LaunchedEffect(Unit) {
         root = withContext(Dispatchers.IO) { VmController.rootAvailable() }
+        gpuInfo = withContext(Dispatchers.IO) { GpuRepository.detect() }
     }
     LaunchedEffect(payload, kernel) {
         preflight = withContext(Dispatchers.IO) { Preflight.check(kernel) }
@@ -243,6 +275,55 @@ fun ShellScreen() {
             }
             item { PreflightCard(preflight) }
             item {
+                DeviceProfileCard(
+                    collectedAt = profileAt,
+                    busy = profileBusy,
+                    onCollect = {
+                        DeviceProfile.setConsented(context, true)
+                        collectProfile()
+                    },
+                    onShare = {
+                        if (!DeviceProfile.share(context)) {
+                            scope.launch { snackbar.showSnackbar("Collect the profile first") }
+                        }
+                    },
+                    onDelete = { showProfileDelete = true },
+                )
+            }
+            item {
+                GpuCard(
+                    info = gpuInfo,
+                    installed = gpuVersion,
+                    busy = gpuBusy,
+                    progress = gpuProgress,
+                    status = gpuStatus,
+                    onInstall = {
+                        scope.launch {
+                            gpuBusy = true
+                            gpuProgress = 0f
+                            gpuStatus = "Checking GPU pack…"
+                            try {
+                                val (version, _) = withContext(Dispatchers.IO) {
+                                    GpuRepository.install(
+                                        context,
+                                        BuildConfig.GPU_MANIFEST_URL,
+                                    ) { progress, name ->
+                                        gpuProgress = progress
+                                        gpuStatus = name
+                                    }
+                                }
+                                gpuVersion = version
+                                gpuStatus = "GPU pack $version installed"
+                            } catch (throwable: Throwable) {
+                                gpuStatus = "Failed: ${throwable.message ?: "unknown error"}"
+                            } finally {
+                                gpuBusy = false
+                            }
+                        }
+                    },
+                )
+            }
+            item {
                 ConfigCard(
                     memoryMb = memoryMb,
                     onMemory = { memoryMb = it },
@@ -272,6 +353,50 @@ fun ShellScreen() {
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    if (showProfileDelete) {
+        AlertDialog(
+            onDismissRequest = { showProfileDelete = false },
+            icon = { Icon(Icons.Rounded.Delete, contentDescription = null) },
+            title = { Text(stringResource(R.string.profile_delete_title)) },
+            text = { Text(stringResource(R.string.profile_delete_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showProfileDelete = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { DeviceProfile.delete(context) }
+                        profileAt = null
+                        snackbar.showSnackbar("Device profile deleted")
+                    }
+                }) { Text(stringResource(R.string.profile_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProfileDelete = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    if (showProfileConsent) {
+        AlertDialog(
+            onDismissRequest = { showProfileConsent = false },
+            title = { Text(stringResource(R.string.profile_consent_title)) },
+            text = { Text(stringResource(R.string.profile_consent_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    DeviceProfile.setConsented(context, true)
+                    showProfileConsent = false
+                    collectProfile()
+                }) { Text(stringResource(R.string.profile_allow)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProfileConsent = false }) {
+                    Text(stringResource(R.string.profile_not_now))
+                }
+            },
+        )
     }
 
     if (showConfirm) {
@@ -430,6 +555,108 @@ private fun BootMenuCard(selected: Int, onSelect: (Int) -> Unit) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GpuCard(
+    info: GpuInfo?,
+    installed: String?,
+    busy: Boolean,
+    progress: Float,
+    status: String?,
+    onInstall: () -> Unit,
+) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(stringResource(R.string.gpu_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.gpu_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                when {
+                    info == null -> stringResource(R.string.gpu_detecting)
+                    info.isAdreno -> "${info.label} · egl=${info.egl.ifBlank { "?" }} · vulkan=${info.vulkan.ifBlank { "?" }}"
+                    else -> stringResource(R.string.gpu_none)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+            )
+            if (busy) {
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            }
+            Text(
+                status ?: installed?.let { stringResource(R.string.gpu_installed, it) }
+                    ?: stringResource(R.string.gpu_idle),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+            )
+            Button(onClick = onInstall, enabled = !busy) {
+                Icon(Icons.Rounded.Download, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.gpu_install))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceProfileCard(
+    collectedAt: String?,
+    busy: Boolean,
+    onCollect: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(stringResource(R.string.profile_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.profile_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                if (busy) {
+                    stringResource(R.string.profile_working)
+                } else {
+                    collectedAt?.let { stringResource(R.string.profile_collected, it) }
+                        ?: stringResource(R.string.profile_missing)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onCollect, enabled = !busy) {
+                    Icon(Icons.Rounded.Download, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stringResource(
+                            if (collectedAt == null) R.string.profile_collect else R.string.profile_refresh
+                        )
+                    )
+                }
+                if (collectedAt != null) {
+                    FilledTonalButton(onClick = onShare) {
+                        Icon(Icons.Rounded.Share, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.profile_share))
+                    }
+                    TextButton(onClick = onDelete) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.profile_delete))
                     }
                 }
             }

@@ -99,6 +99,16 @@ object VmController {
         finished && text.contains("uid=0")
     }.getOrDefault(false)
 
+    /** Runs a shell command as root and returns its combined output. */
+    fun rootExec(command: String, timeoutSeconds: Long = 30): String = runCatching {
+        val process = ProcessBuilder(suBinary(), "-c", command)
+            .redirectErrorStream(true)
+            .start()
+        val text = process.inputStream.bufferedReader().use { it.readText() }
+        process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        text
+    }.getOrDefault("")
+
     fun rootFileExists(path: String): Boolean = runCatching {
         val probe = ProcessBuilder(suBinary(), "-c", "test -e '$path' && echo yes")
             .redirectErrorStream(true)

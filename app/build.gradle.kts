@@ -19,6 +19,11 @@ android {
             "FIRMWARE_MANIFEST_URL",
             "\"https://github.com/vvirei333/SilverAPK/releases/latest/download/manifest.json\"",
         )
+        buildConfigField(
+            "String",
+            "GPU_MANIFEST_URL",
+            "\"https://github.com/vvirei333/SilverAPK/releases/latest/download/gpu.json\"",
+        )
     }
 
     buildTypes {

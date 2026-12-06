@@ -78,14 +78,14 @@ object FirmwareRepository {
         return kernel to disk
     }
 
-    private fun asset(json: JSONObject) = FirmwareAsset(
+    fun asset(json: JSONObject) = FirmwareAsset(
         file = json.getString("file"),
         url = json.getString("url"),
         sha256 = json.getString("sha256").lowercase(),
         size = json.getLong("size"),
     )
 
-    private fun download(asset: FirmwareAsset, directory: File, onProgress: (Long) -> Unit): File {
+    fun download(asset: FirmwareAsset, directory: File, onProgress: (Long) -> Unit): File {
         val target = File(directory, asset.file)
         if (target.isFile && target.length() == asset.size && digest(target) == asset.sha256) {
             onProgress(asset.size)
