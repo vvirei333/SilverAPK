@@ -135,6 +135,7 @@ fun ShellScreen() {
     var gpuBusy by remember { mutableStateOf(false) }
     var gpuProgress by remember { mutableFloatStateOf(0f) }
     var gpuStatus by remember { mutableStateOf<String?>(null) }
+    var showGpuDelete by remember { mutableStateOf(false) }
 
     val collectProfile: () -> Unit = {
         if (root != true) {
@@ -207,7 +208,7 @@ fun ShellScreen() {
                     onStart = {
                         when {
                             payload == Payload.Xnu.ordinal -> scope.launch {
-                                snackbar.showSnackbar("XNU / iOS hosted payload — next phase")
+                                snackbar.showSnackbar("Darwin/XNU track: research image not published yet")
                             }
                             root != true -> scope.launch {
                                 snackbar.showSnackbar("Root (Magisk su) is required")
@@ -297,6 +298,7 @@ fun ShellScreen() {
                     busy = gpuBusy,
                     progress = gpuProgress,
                     status = gpuStatus,
+                    onDelete = { showGpuDelete = true },
                     onInstall = {
                         scope.launch {
                             gpuBusy = true
@@ -353,6 +355,31 @@ fun ShellScreen() {
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    if (showGpuDelete) {
+        AlertDialog(
+            onDismissRequest = { showGpuDelete = false },
+            icon = { Icon(Icons.Rounded.Delete, contentDescription = null) },
+            title = { Text(stringResource(R.string.gpu_delete_title)) },
+            text = { Text(stringResource(R.string.gpu_delete_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showGpuDelete = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { GpuRepository.delete(context) }
+                        gpuVersion = null
+                        gpuStatus = null
+                        snackbar.showSnackbar("GPU pack deleted")
+                    }
+                }) { Text(stringResource(R.string.gpu_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGpuDelete = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
     }
 
     if (showProfileDelete) {
@@ -570,6 +597,7 @@ private fun GpuCard(
     progress: Float,
     status: String?,
     onInstall: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -601,10 +629,19 @@ private fun GpuCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
             )
-            Button(onClick = onInstall, enabled = !busy) {
-                Icon(Icons.Rounded.Download, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.gpu_install))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onInstall, enabled = !busy) {
+                    Icon(Icons.Rounded.Download, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.gpu_install))
+                }
+                if (installed != null) {
+                    TextButton(onClick = onDelete, enabled = !busy) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.gpu_delete))
+                    }
+                }
             }
         }
     }

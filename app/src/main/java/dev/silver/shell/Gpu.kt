@@ -40,6 +40,13 @@ object GpuRepository {
         return if (version.isFile) version.readText().trim().ifBlank { null } else null
     }
 
+    fun delete(context: Context): Boolean {
+        val directory = directory(context)
+        val removed = directory.listFiles()?.map { it.delete() }?.any { it } ?: false
+        directory.delete()
+        return removed
+    }
+
     fun directory(context: Context): File =
         File(context.getExternalFilesDir(null), "gpu").apply { mkdirs() }
 

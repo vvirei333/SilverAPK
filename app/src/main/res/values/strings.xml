@@ -21,8 +21,8 @@
     <string name="payload_toolbox_desc">Kernel with the small toolbox image (planned).</string>
     <string name="payload_os_title">WerewolfOS</string>
     <string name="payload_os_desc">Full OS: SFS, Linux ABI, Denial.</string>
-    <string name="payload_xnu_title">XNU / iOS (hosted)</string>
-    <string name="payload_xnu_desc">OneiOS xnuhost as a Linux process; no Gunyah. Next phase.</string>
+    <string name="payload_xnu_title">Darwin / XNU (VM)</string>
+    <string name="payload_xnu_desc">XNU + open Darwin userland in the Gunyah VM. Stock iOS needs iBoot/SEP; out of scope.</string>
     <string name="action_export">Export</string>
     <string name="preflight">Preflight</string>
     <string name="preflight_ok">ok</string>
@@ -64,6 +64,9 @@
     <string name="gpu_idle">Pack not installed</string>
     <string name="gpu_installed">Pack %1$s installed</string>
     <string name="gpu_failed">Failed: %1$s</string>
+    <string name="gpu_delete">Delete pack</string>
+    <string name="gpu_delete_title">Delete GPU pack?</string>
+    <string name="gpu_delete_body">Removes the staged Adreno pack from this device. Firmware and the device profile are not touched.</string>
     <string name="config">Configuration</string>
     <string name="guest_memory">Guest memory</string>
     <string name="kernel_image">Kernel Image</string>
