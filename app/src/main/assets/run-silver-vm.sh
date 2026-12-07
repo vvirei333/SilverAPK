@@ -70,7 +70,7 @@ if [ ! -r "$KERNEL" ]; then
     exit 1
 fi
 
-COMMON="run --disable-sandbox --mem $MEM_MB --serial type=stdout,hardware=serial,num=1"
+COMMON="run --disable-sandbox --mem $MEM_MB --cpus 1"
 if [ -n "$DISK" ]; then
     if [ ! -r "$DISK" ]; then
         echo "silver-vm: disk not found at $DISK" >&2
@@ -89,6 +89,7 @@ case "$MODE" in
         echo "LD_LIBRARY_PATH=$CROSVM_LIBS $CROSVM $COMMON \\"
         echo "  --hypervisor $HYPERVISOR --protected-vm-pseudo-unprotected \\"
         echo "  --hugepages --prepare-lend-mthp-mode single \\"
+        echo "  --serial type=file,hardware=serial,num=1,path=$SILVER_DIR/serial.log,console \\"
         echo "  $(quote "$KERNEL")"
         echo
         echo "Add --dump-device-tree-blob PATH to inspect the generated FDT."
@@ -114,12 +115,27 @@ case "$MODE" in
             exit 2
         fi
         mkdir -p "$(dirname "$LOG")"
-        echo "silver-vm: starting, log=$LOG"
-        exec env LD_LIBRARY_PATH=$CROSVM_LIBS "$CROSVM" $COMMON \
+        SERIAL=${SERIAL:-$SILVER_DIR/serial.log}
+        : > "$SERIAL"
+        echo "silver-vm: starting, log=$LOG serial=$SERIAL"
+        # crosvm's own log and the guest serial must not share one stream: a
+        # logger write can block the vCPU's UART MMIO. Give serial its own file
+        # and tail it into the app's console.
+        env LD_LIBRARY_PATH=$CROSVM_LIBS "$CROSVM" $COMMON \
             --hypervisor "$HYPERVISOR" \
             --protected-vm-pseudo-unprotected \
             --hugepages --prepare-lend-mthp-mode single \
-            "$KERNEL" >"$LOG" 2>&1
+            --serial "type=file,hardware=serial,num=1,path=$SERIAL,console" \
+            "$KERNEL" >"$LOG" 2>&1 &
+        pid=$!
+        tail -n +1 -f "$SERIAL" &
+        tpid=$!
+        wait $pid
+        rc=$?
+        kill $tpid 2>/dev/null || true
+        wait $tpid 2>/dev/null || true
+        echo "silver-vm: crosvm exited rc=$rc"
+        exit $rc
         ;;
     *)
         echo "usage: $0 [--dry-run|--dump-fdt|--run]" >&2
