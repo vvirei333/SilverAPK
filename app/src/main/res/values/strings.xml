@@ -20,7 +20,7 @@
     <string name="payload_toolbox_title">Silver + toolbox</string>
     <string name="payload_toolbox_desc">Kernel with the small toolbox image (planned).</string>
     <string name="payload_os_title">WerewolfOS</string>
-    <string name="payload_os_desc">Full OS: SFS, Linux ABI, Denial.</string>
+    <string name="payload_os_desc">Full OS: SFS, Linux ABI, Android personality.</string>
     <string name="payload_xnu_title">Darwin / XNU (VM)</string>
     <string name="payload_xnu_desc">XNU + open Darwin userland in the Gunyah VM. Stock iOS needs iBoot/SEP; out of scope.</string>
     <string name="action_export">Export</string>

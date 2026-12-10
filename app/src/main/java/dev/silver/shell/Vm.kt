@@ -31,6 +31,7 @@ object VmState {
 }
 
 object VmController {
+    private const val RUNTIME_VERSION = "dev-0.0.6"
     private var process: Process? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -45,6 +46,8 @@ object VmController {
         VmState.running.value = true
         scope.launch {
             try {
+                stageRuntime(context, config.workDir)
+                stagePrep()
                 val script = installScript(context, config.workDir)
                 File(config.workDir).mkdirs()
                 val command = buildString {
@@ -90,6 +93,51 @@ object VmController {
                     .waitFor(3, TimeUnit.SECONDS)
             }
         }
+    }
+
+    /** Gunyah needs shmem THP and the host-share GKI module before a VM starts. */
+    private fun stagePrep() {
+        runCatching {
+            ProcessBuilder(
+                suBinary(),
+                "-c",
+                "echo advise > /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null || true",
+            ).redirectErrorStream(true).start().waitFor(5, TimeUnit.SECONDS)
+        }
+        runCatching {
+            val command =
+                "if [ ! -e /dev/gunyah_share ]; then " +
+                    "for ko in /data/local/tmp/silver/usr/lib/modules/android14-6.1/*.ko; do " +
+                    "[ -e \"\$ko\" ] && insmod \"\$ko\" 2>/dev/null; done; fi"
+            ProcessBuilder(suBinary(), "-c", command)
+                .redirectErrorStream(true).start().waitFor(20, TimeUnit.SECONDS)
+        }
+    }
+
+    /** Loads the bundled runtime and Gunyah prerequisites (safe to call often). */
+    fun prepare(context: Context) {
+        stageRuntime(context, "/data/local/tmp/silver")
+        stagePrep()
+    }
+
+    /** Extracts the bundled crosvm runtime once, so no external VM app is needed. */
+    private fun stageRuntime(context: Context, workDir: String) {
+        val marker = rootExec("cat '$workDir/usr/.runtime-version' 2>/dev/null").trim()
+        if (marker == RUNTIME_VERSION && rootFileExists("$workDir/usr/bin/crosvm")) return
+        VmState.append("staging bundled crosvm runtime...")
+        val command =
+            "mkdir -p '$workDir' && tar xzf - -C '$workDir' && " +
+                "chmod -R 755 '$workDir/usr/bin' '$workDir/usr/lib' 2>/dev/null"
+        val installer = ProcessBuilder(suBinary(), "-c", command)
+            .redirectErrorStream(true)
+            .start()
+        context.assets.open("runtime.tar.gz").use { input ->
+            installer.outputStream.use { output -> input.copyTo(output) }
+        }
+        val text = installer.inputStream.bufferedReader().readText()
+        installer.waitFor(180, TimeUnit.SECONDS)
+        rootExec("echo $RUNTIME_VERSION > '$workDir/usr/.runtime-version'")
+        if (text.isNotBlank()) VmState.append(text.trim())
     }
 
     fun rootAvailable(): Boolean = runCatching {

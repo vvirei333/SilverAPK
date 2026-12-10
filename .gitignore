@@ -10,3 +10,9 @@ captures/
 .cxx/
 *.apk
 *.aab
+
+# Bundled runtime tarball is a release artifact: rebuild with
+# tools/stage-runtime.sh, do not commit it.
+app/src/main/assets/runtime.tar.gz
+# Gradle build logs
+build*.log

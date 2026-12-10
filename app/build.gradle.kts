@@ -17,7 +17,7 @@ android {
         buildConfigField(
             "String",
             "FIRMWARE_MANIFEST_URL",
-            "\"https://github.com/vvirei333/SilverAPK/releases/latest/download/manifest.json\"",
+            "\"http://127.0.0.1:8080/manifest.json\"",
         )
         buildConfigField(
             "String",

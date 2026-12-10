@@ -47,10 +47,13 @@ MODE=${1:---dry-run}
 
 # Android 6.1 Gunyah needs /dev/gunyah_share for GH_SHARE_BLOB; without it
 # crosvm fails right after GH_VM_START with ENOENT. Load the staged module.
-if [ ! -e /dev/gunyah_share ] && [ -d "$SILVER_DIR/modules" ]; then
-    for ko in "$SILVER_DIR"/modules/*.ko; do
-        [ -e "$ko" ] || continue
-        insmod "$ko" 2>/dev/null || true
+if [ ! -e /dev/gunyah_share ]; then
+    for dir in "$SILVER_DIR/usr/lib/modules/android14-6.1" "$SILVER_DIR/modules"; do
+        [ -d "$dir" ] || continue
+        for ko in "$dir"/*.ko; do
+            [ -e "$ko" ] || continue
+            insmod "$ko" 2>/dev/null || true
+        done
     done
 fi
 # Gunyah counts lent memory against RLIMIT_MEMLOCK (Android default is 64 KB).
@@ -87,7 +90,7 @@ quote() {
 case "$MODE" in
     --dry-run)
         echo "LD_LIBRARY_PATH=$CROSVM_LIBS $CROSVM $COMMON \\"
-        echo "  --hypervisor $HYPERVISOR --protected-vm-pseudo-unprotected \\"
+        echo "  --hypervisor $HYPERVISOR \\"
         echo "  --hugepages --prepare-lend-mthp-mode single \\"
         echo "  --serial type=file,hardware=serial,num=1,path=$SILVER_DIR/serial.log,console \\"
         echo "  $(quote "$KERNEL")"
