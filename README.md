@@ -1,4 +1,17 @@
-# SilverAPK — WerewolfOS shell for Android
+<p align="center">
+  <img src="assets/banner.svg" alt="SilverAPK — an Android host for WerewolfOS" width="100%">
+</p>
+
+<p align="center">
+  <img alt="Platform: Android arm64" src="https://img.shields.io/badge/platform-Android%20arm64-3ddc84?style=flat-square&logo=android&logoColor=white">
+  <img alt="VM: crosvm + Gunyah" src="https://img.shields.io/badge/VM-crosvm%20%2B%20Gunyah-475569?style=flat-square">
+  <img alt="Guest: RAM-only" src="https://img.shields.io/badge/guest-RAM--only-334155?style=flat-square">
+  <img alt="Status: prototype" src="https://img.shields.io/badge/status-prototype-d97706?style=flat-square">
+</p>
+
+<h1 align="center">SilverAPK</h1>
+
+<p align="center"><em>A rooted-Android host for the WerewolfOS microkernel — no partition written, the guest lives in RAM.</em></p>
 
 Android app that hosts the WerewolfOS project on a rooted ARM64 device: it
 starts the Silver microkernel and the full OS inside a `crosvm + Gunyah` VM,
