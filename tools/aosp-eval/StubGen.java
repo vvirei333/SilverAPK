@@ -52,8 +52,14 @@ public class StubGen {
         load.visitEnd();
         MethodVisitor setB = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeSetHealthBinder", "(Landroid/os/IBinder;)V", null, null);
         setB.visitEnd();
+        MethodVisitor setA = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeSetApexBinder", "(Landroid/os/IBinder;)V", null, null);
+        setA.visitEnd();
         MethodVisitor inst = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallHooks", "()V", null, null);
         inst.visitEnd();
+        MethodVisitor instSp = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallSystemPropertiesHook", "()V", null, null);
+        instSp.visitEnd();
+        MethodVisitor instSs = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallSystemServerHooks", "()V", null, null);
+        instSs.visitEnd();
         cw.visitEnd();
         Path out = Paths.get(outDir, internalName + ".class");
         Files.createDirectories(out.getParent());

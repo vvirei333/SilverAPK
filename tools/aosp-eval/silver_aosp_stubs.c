@@ -1,7 +1,9 @@
 #include <jni.h>
 #include <string.h>
+#include <stdio.h>
 
 static jobject g_fake_health = NULL;
+static jobject g_fake_apex = NULL;
 
 JNIEXPORT void JNICALL Java_com_android_server_lights_LightsService_setLight_1native(
     JNIEnv *env, jobject thiz, jint light, jint color, jint mode,
@@ -12,12 +14,17 @@ JNIEXPORT void JNICALL Java_com_android_server_lights_LightsService_setLight_1na
 
 static jobject hook_waitForServiceNative(JNIEnv *env, jclass clazz, jstring name) {
     (void)clazz;
-    if (name == NULL || g_fake_health == NULL) return NULL;
+    if (name == NULL) return NULL;
     const char *utf = (*env)->GetStringUTFChars(env, name, NULL);
-    int health = utf != NULL && strcmp(utf, "android.hardware.health.IHealth/default") == 0;
-    if (utf != NULL) (*env)->ReleaseStringUTFChars(env, name, utf);
-    if (!health) return NULL;
-    return (*env)->NewLocalRef(env, g_fake_health);
+    if (utf == NULL) return NULL;
+    jobject result = NULL;
+    if (strcmp(utf, "android.hardware.health.IHealth/default") == 0 && g_fake_health != NULL) {
+        result = (*env)->NewLocalRef(env, g_fake_health);
+    } else if (strcmp(utf, "apexservice") == 0 && g_fake_apex != NULL) {
+        result = (*env)->NewLocalRef(env, g_fake_apex);
+    }
+    (*env)->ReleaseStringUTFChars(env, name, utf);
+    return result;
 }
 
 JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeSetHealthBinder(
@@ -37,5 +44,63 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
     if (rc != 0) {
         jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
         if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives waitForServiceNative failed");
+    }
+}
+
+static void hook_system_properties_native_set(JNIEnv *env, jclass clazz, jstring key, jstring val) {
+    (void)env; (void)clazz; (void)key; (void)val;
+}
+
+JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeInstallSystemPropertiesHook(
+    JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    jclass sp = (*env)->FindClass(env, "android/os/SystemProperties");
+    if (sp == NULL) return;
+    JNINativeMethod m = {"native_set", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)hook_system_properties_native_set};
+    jint rc = (*env)->RegisterNatives(env, sp, &m, 1);
+    if (rc != 0) {
+        jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
+        if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives SystemProperties.native_set failed");
+    }
+}
+
+JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeSetApexBinder(
+    JNIEnv *env, jclass clazz, jobject binder) {
+    (void)clazz;
+    if (g_fake_apex != NULL) (*env)->DeleteGlobalRef(env, g_fake_apex);
+    g_fake_apex = binder == NULL ? NULL : (*env)->NewGlobalRef(env, binder);
+}
+
+static void hook_noop_void(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    fprintf(stderr, "SYSHOOK: hook_noop_void called\n");
+    fflush(stderr);
+}
+
+static jlong hook_return_zero_long(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    fprintf(stderr, "SYSHOOK: hook_return_zero_long called\n");
+    fflush(stderr);
+    return 0;
+}
+
+static void hook_noop_long(JNIEnv *env, jclass clazz, jlong v) {
+    (void)env; (void)clazz; (void)v;
+}
+
+JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeInstallSystemServerHooks(
+    JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    jclass ss = (*env)->FindClass(env, "com/android/server/SystemServer");
+    if (ss == NULL) return;
+    JNINativeMethod m[] = {
+        {"startMemtrackProxyService", "()V", (void *)hook_noop_void},
+        {"startIncrementalService", "()J", (void *)hook_return_zero_long},
+        {"setIncrementalServiceSystemReady", "(J)V", (void *)hook_noop_long},
+    };
+    jint rc = (*env)->RegisterNatives(env, ss, m, 3);
+    if (rc != 0) {
+        jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
+        if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives SystemServer.startMemtrackProxyService failed");
     }
 }

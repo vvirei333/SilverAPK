@@ -161,6 +161,26 @@ with the debug APK installed via `adb install -r`:
   `clipboard`, `system_config`, `feature_flags`, `uimode`, `dropbox`,
   `transparency`, `tradeinmode`, `thermalservice`, `battery`,
   `batteryproperties`, `notification`, plus the fake AIDL health entry).
+- Real `SystemServer` bootstrap attempt in the APK sandbox
+  (`tools/aosp-eval/SystemServerProbe.java`, run via `app_process64` as app
+  UID under `run-as`): preloads 11 APEX/Bionic libraries copied to
+  `jniLibs` (`libdl_android`, `libnativehelper`, `libstatssocket`,
+  `libstatspull`, `libadb_pairing_auth/connection/server`, `libicuuc`,
+  `libicui18n`, `libicu`, `libandroidicu`) from `nativeLibraryDir`, then
+  `System.load("/system/lib64/libandroid_servers.so")` succeeds. CLASSPATH
+  includes `services.jar`, staged `services_classes2.dex`/`classes3.dex`,
+  `service-art.jar`, `service-crashrecovery.jar` and `org.lineageos.platform.jar`.
+  JNI `RegisterNatives` hooks cover `SystemProperties.native_set`,
+  `SystemServer.startMemtrackProxyService`, `startIncrementalService` and
+  `setIncrementalServiceSystemReady`; local `IServiceManager` + fake
+  `apexservice` are installed. Real `com.android.server.SystemServer.main`
+  enters `startBootstrapServices` and publishes local services
+  `system_server_dumper`, `protolog_configuration`, `platform_compat`,
+  `platform_compat_native`, `file_integrity`, `device_identifiers`,
+  `feature_flags`, `uri_grants`, `powerstats`, `activity_task`,
+  `batterystats`, `appops`, `dataloader_manager`; then crashes SIGSEGV
+  entering `PowerManagerService`. No `zygote64`, SystemUI, Launcher or
+  first frame yet.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
