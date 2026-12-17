@@ -21,6 +21,15 @@ Runtime/Bionic code stays in high VA and keeps using Android's own Linux
 syscalls. Guest code lives at `0x40000000…` with a dedicated stack at
 `0x60000000`, so the trap can distinguish the two without a hypervisor.
 
+The no-VM data path is Android host -> APK (`libskernel.so`) -> Silver
+syscalls -> Silver/WerewolfOS userland: files, sockets, IPC and spawned ELFs
+are translated in the app sandbox.  A full bare-metal Silver kernel or a
+second Android system image cannot be nested inside the app sandbox without
+KVM/root; the separate QEMU GSI runs exercise Android userspace on the Silver
+kernel's Linux ABI personality and are only a lab harness until a device boot
+path exists.  Host hardware (display surface, touch input) can later be
+exposed through the same APK bridge as additional Silver-side devices.
+
 ## What works today (2026-12-17)
 
 Verified on a Realme GT Neo 5 (`2c0f09d9`, Android 16 GSI `tdgsi_arm64_ab-user`)
