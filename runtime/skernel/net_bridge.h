@@ -683,6 +683,11 @@ static void tcp_flush_and_poll(struct nb_dev *dev, struct nb_queue *out) {
                     break;
                 } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                     break;
+                } else if (errno == ECONNRESET) {
+                    /* A proxy/peer reset after delivering its response is a
+                       half-close from the application's point of view. */
+                    flow->host_eof = 1;
+                    break;
                 } else {
                     tcp_send_rst(dev, flow, out);
                     tcp_close(flow);

@@ -384,14 +384,26 @@ int main(void) {
     flen = build_tcp(frame, loop_ip, guest_port, server_port,
                      guest_next, received.ack, 0x11, 8192, NULL, 0);
     nb_input(dev, frame, flen, &queue);
-    for (int i = 0; i < 100; i++) {
+    int got_fin = 0;
+    for (int i = 0; i < 200 && !got_fin; i++) {
         nb_poll(dev, nb_monotonic_ms(), &queue);
-        nb_queue_init(&queue);
-        usleep(1000);
+        while (queue.count > 0) {
+            rf = nb_queue_peek(&queue);
+            verify_ipv4_checksums(rf->data, rf->len);
+            if (rf->len >= 14 + 20 + 20 && rf->data[14 + 9] == 6) {
+                const uint8_t *ip = rf->data + 14;
+                size_t ihl = (size_t)(ip[0] & 0x0F) * 4;
+                const uint8_t *tcp = ip + ihl;
+                if (((tcp[2] << 8) | tcp[3]) == guest_port && (tcp[13] & 0x01)) got_fin = 1;
+            }
+            nb_queue_pop(&queue);
+        }
+        if (!got_fin) usleep(1000);
     }
+    assert(got_fin);
     pthread_join(echo_thread, NULL);
     close(listen_fd);
-    printf("TCP proxy echo ok\n");
+    printf("TCP proxy echo + FIN close ok\n");
 
     /* 5. UDP relay through a real host loopback UDP echo server. */
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
