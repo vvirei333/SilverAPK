@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -118,6 +120,16 @@ fun ShellScreen(
     var command by rememberSaveable { mutableStateOf("") }
     val pendingCommand = rememberSaveable { mutableStateOf(initialCommand) }
     var autoExported by rememberSaveable { mutableStateOf(false) }
+    var history by remember { mutableStateOf(CommandHistory.load(context)) }
+    val sendCommand: (String) -> Boolean = { raw ->
+        val text = raw.trimEnd('\r', '\n')
+        if (text.isNotEmpty() && NativeRuntime.send(text)) {
+            history = CommandHistory.remember(context, text)
+            true
+        } else {
+            false
+        }
+    }
     val device = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
 
@@ -128,7 +140,7 @@ fun ShellScreen(
         val pending = pendingCommand.value
         if (running && !pending.isNullOrBlank()) {
             delay(500)
-            if (NativeRuntime.send(pending)) pendingCommand.value = null
+            if (sendCommand(pending)) pendingCommand.value = null
         }
     }
     LaunchedEffect(log.size) {
@@ -337,12 +349,41 @@ fun ShellScreen(
                 )
                 FilledTonalButton(
                     onClick = {
-                        if (NativeRuntime.send(command)) command = ""
+                        if (sendCommand(command)) command = ""
                     },
                     enabled = running && command.isNotBlank(),
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
                 }
+            }
+            if (history.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "recent",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    history.forEach { item ->
+                        TextButton(
+                            onClick = { command = item },
+                        ) {
+                            Text(
+                                if (item.length > 28) item.take(26) + "…" else item,
+                                maxLines = 1,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Spacer(Modifier.size(8.dp))
             }
         }
     }

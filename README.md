@@ -38,8 +38,10 @@ with the debug APK installed via `adb install -r`:
   Wolfser command remains in the rebuilt shell).
 - Convenient logging: each run writes a timestamped session log to app
   storage (`Documents/logs/silver-*.log`, last 12 kept); `Export`, `Share`
-  and `Copy` publish it via MediaStore into `Download/WerewolfOS/` (shown in the system
-  Files/Documents app).
+  and `Copy` publish it via MediaStore into `Download/WerewolfOS/` as
+  `silver-*.txt` (shown in the system Files/Documents app).
+- Recent commands are remembered in `silver_ui` prefs and shown as one-tap
+  chips under the command box.
 - `skernel` currently bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info, memory info (v1/v2), health,
   register/unregister/lookup (single-process stubs), task-list/receive (stubs),
