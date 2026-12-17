@@ -110,6 +110,28 @@ struct silver_fs_usage {
 
 #define SILVER_GUEST_STACK_BASE 0x60000000ULL
 #define SILVER_GUEST_STACK_SIZE (2ULL * 1024 * 1024)
+#define IPC_MAX_TASKS 64
+#define IPC_NAME_MAX 32
+#define IPC_MAILBOX_DEPTH 16
+#define IPC_SYSCALL_TIMEOUT (~1ULL)
+#define IPC_SYSCALL_ERROR (~0ULL)
+
+struct ipc_message {
+    uint64_t sender;
+    uint8_t payload[32];
+};
+
+struct ipc_task {
+    uint64_t pid;
+    char name[IPC_NAME_MAX];
+    uint32_t head;
+    uint32_t tail;
+    struct ipc_message mailbox[IPC_MAILBOX_DEPTH];
+};
+
+struct ipc_state {
+    struct ipc_task tasks[IPC_MAX_TASKS];
+};
 
 static uint64_t start_ns;
 static char guest_cwd[SILVER_PATH_MAX];
@@ -119,6 +141,7 @@ static char guest_args[256];
 static uint64_t guest_map_lo = ~0ULL;
 static uint64_t guest_map_hi = 0;
 static pid_t child_pids[64];
+static struct ipc_state *ipc_state;
 
 static int load_guest(const char *path, uint64_t *entry_out, uint64_t *sp_out);
 
@@ -259,6 +282,75 @@ static int fs_usage_walk(const char *host, int depth, struct silver_fs_usage *us
     return 0;
 }
 
+static void ipc_ensure_self(void) {
+    if (!ipc_state) return;
+    pid_t self = getpid();
+    struct ipc_task *free_slot = NULL;
+    for (int i = 0; i < IPC_MAX_TASKS; i++) {
+        struct ipc_task *task = &ipc_state->tasks[i];
+        if (task->pid == (uint64_t)self) return;
+        if (task->pid == 0 && !free_slot) free_slot = task;
+    }
+    if (free_slot) memset(free_slot, 0, sizeof(*free_slot));
+    if (free_slot) free_slot->pid = (uint64_t)self;
+}
+
+static struct ipc_task *ipc_find_pid(uint64_t pid) {
+    if (!ipc_state || pid == 0) return NULL;
+    for (int i = 0; i < IPC_MAX_TASKS; i++) {
+        if (ipc_state->tasks[i].pid == pid) return &ipc_state->tasks[i];
+    }
+    return NULL;
+}
+
+static void ipc_remove_self(void) {
+    if (!ipc_state) return;
+    pid_t self = getpid();
+    struct ipc_task *task = ipc_find_pid((uint64_t)self);
+    if (task) memset(task, 0, sizeof(*task));
+}
+
+static int ipc_task_alive(uint64_t pid) {
+    struct ipc_task *task = ipc_find_pid(pid);
+    if (!task) return 0;
+    if (pid == (uint64_t)getpid()) return 1;
+    return kill((pid_t)pid, 0) == 0;
+}
+
+static int ipc_register_name(const char *name) {
+    ipc_ensure_self();
+    struct ipc_task *task = ipc_find_pid((uint64_t)getpid());
+    if (!task) return -1;
+    memset(task->name, 0, sizeof(task->name));
+    strncpy(task->name, name, sizeof(task->name) - 1);
+    return 0;
+}
+
+static uint64_t ipc_lookup_name(const char *name) {
+    if (!ipc_state || name[0] == '\0') return 0;
+    for (int i = 0; i < IPC_MAX_TASKS; i++) {
+        struct ipc_task *task = &ipc_state->tasks[i];
+        if (task->pid == 0 || task->name[0] == '\0') continue;
+        if (strcmp(task->name, name) != 0) continue;
+        if (ipc_task_alive(task->pid)) return task->pid;
+        memset(task, 0, sizeof(*task));
+    }
+    return 0;
+}
+
+static uint64_t ipc_send_message(uint64_t target, const struct ipc_message *msg) {
+    if (!ipc_state) return IPC_SYSCALL_ERROR;
+    struct ipc_task *task = ipc_find_pid(target);
+    if (!task || !ipc_task_alive(target)) return IPC_SYSCALL_ERROR;
+    uint32_t next = (task->head + 1) % IPC_MAILBOX_DEPTH;
+    if (next == task->tail) return IPC_SYSCALL_ERROR;
+    struct ipc_message stored = *msg;
+    stored.sender = (uint64_t)getpid();
+    task->mailbox[task->head] = stored;
+    task->head = next;
+    return 0;
+}
+
 static int remember_child(pid_t pid) {
     for (int i = 0; i < 64; i++) {
         if (child_pids[i] == 0) {
@@ -307,6 +399,7 @@ static uint64_t spawn_image(const char *path, uint64_t argument, const char *arg
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() == 1) _exit(127);
+        ipc_ensure_self();
         uint64_t old_lo = guest_map_lo;
         uint64_t old_hi = guest_map_hi;
         if (old_hi > old_lo) {
@@ -446,15 +539,62 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         memcpy((void *)(uintptr_t)a0, info, sizeof(info));
         return 0;
     }
-    case SYS_REGISTER:
-    case SYS_UNREGISTER:
+    case SYS_REGISTER: {
+        char name[IPC_NAME_MAX];
+        if (read_guest_cstr(a0, name, sizeof(name)) < 0) return IPC_SYSCALL_ERROR;
+        if (name[0] == '\0') return IPC_SYSCALL_ERROR;
+        return ipc_register_name(name) == 0 ? 0 : IPC_SYSCALL_ERROR;
+    }
+    case SYS_UNREGISTER: {
+        ipc_ensure_self();
+        struct ipc_task *task = ipc_find_pid((uint64_t)getpid());
+        if (task) memset(task->name, 0, sizeof(task->name));
         return 0;
-    case SYS_LOOKUP:
+    }
+    case SYS_LOOKUP: {
+        char name[IPC_NAME_MAX];
+        if (read_guest_cstr(a0, name, sizeof(name)) < 0) return IPC_SYSCALL_ERROR;
+        return ipc_lookup_name(name);
+    }
+    case SYS_SEND:
+    case 65: { /* SYS_TRY_SEND */
+        if (!guest_range_ok(a1, sizeof(struct ipc_message))) return IPC_SYSCALL_ERROR;
+        struct ipc_message msg;
+        memcpy(&msg, (const void *)(uintptr_t)a1, sizeof(msg));
+        return ipc_send_message(a0, &msg);
+    }
+    case SYS_RECEIVE: {
+        if (!guest_range_ok(a0, sizeof(struct ipc_message))) return IPC_SYSCALL_ERROR;
+        ipc_ensure_self();
+        struct ipc_task *task = ipc_find_pid((uint64_t)getpid());
+        if (!task) return IPC_SYSCALL_ERROR;
+        if (task->head == task->tail) return IPC_SYSCALL_TIMEOUT;
+        struct ipc_message msg = task->mailbox[task->tail];
+        task->tail = (task->tail + 1) % IPC_MAILBOX_DEPTH;
+        memcpy((void *)(uintptr_t)a0, &msg, sizeof(msg));
         return 0;
-    case SYS_TASK_LIST:
-        return 0;
-    case SYS_RECEIVE:
-        return ~1ULL; /* SYSCALL_TIMEOUT */
+    }
+    case SYS_TASK_LIST: {
+        if (a1 == 0) return 0;
+        uint64_t info[64 * 4];
+        uint64_t count = 0;
+        if (ipc_state) {
+            for (int i = 0; i < IPC_MAX_TASKS && count < 64 && count < a1; i++) {
+                struct ipc_task *task = &ipc_state->tasks[i];
+                if (task->pid == 0 || !ipc_task_alive(task->pid)) continue;
+                info[count * 4 + 0] = task->pid;
+                info[count * 4 + 1] = 1; /* live */
+                info[count * 4 + 2] = 0;
+                info[count * 4 + 3] = 0;
+                count++;
+            }
+        }
+        if (count == 0) return 0;
+        uint64_t bytes = count * 4 * sizeof(uint64_t);
+        if (!guest_range_ok(a0, bytes)) return IPC_SYSCALL_ERROR;
+        memcpy((void *)(uintptr_t)a0, info, (size_t)bytes);
+        return count;
+    }
     case SYS_SPAWN_PATH: {
         char guest[SILVER_PATH_MAX], host[1400];
         if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0)
@@ -487,7 +627,7 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
     case SYS_CONSOLE_SET:
         return 0;
     case SYS_TASK_ALIVE:
-        return child_known((pid_t)a0) ? 1 : 0;
+        return ipc_task_alive(a0) ? 1 : 0;
     case SYS_KILL: {
         if (a0 == 0 || a0 > 0x7fffffffULL) return SILVER_SYSCALL_ERROR;
         pid_t pid = (pid_t)a0;
@@ -662,6 +802,7 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         return len;
     }
     case SYS_EXIT:
+        ipc_remove_self();
         _exit((int)(a0 & 0xff));
         return 0;
     default:
@@ -859,6 +1000,13 @@ int main(int argc, char **argv) {
     uint64_t entry = 0, sp = 0;
     start_ns = now_ns();
     init_vfs_root();
+    ipc_state = mmap(NULL, sizeof(struct ipc_state), PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (ipc_state == MAP_FAILED) ipc_state = NULL;
+    if (ipc_state) {
+        memset(ipc_state, 0, sizeof(*ipc_state));
+        ipc_ensure_self();
+    }
     if (load_guest(argv[1], &entry, &sp) != 0) return 1;
     if (install_guest_trap() != 0) {
         perror("install seccomp trap");

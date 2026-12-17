@@ -54,9 +54,12 @@ utility ELFs (`ls`, `cat`, `echo`, `say`, `utils`, `sl`) as ordinary child
 processes of `libskernel.so`; `run <path>` loads another Silver ELF from SFS.
 Verified on device: `ls`, `cat`, `echo`, `say`, `seq`, `head`, `tail`, `wc`,
 `grep`, `cp`, `find`, `sl`, shell redirection (`>`/`>>`), and external
-`run /sfs/hello` (`Hello from ELF!`). Not yet implemented: background task
-table/IPC/mailbox delivery, network services, and bundled `silverd`
-supervision.
+`run /sfs/hello` (`Hello from ELF!`). Basic nameservice/IPC is implemented
+over a shared MAP_SHARED table: `register`/`unregister`/`lookup`, `send`/
+`receive` mailbox with sender identity, and `task_list`/`task_alive`; verified
+with an ELF probe (`IPC OK!`: register, lookup self + parent `howl`, send and
+receive a message). Not yet implemented: blocking IPC timeouts/broadcast,
+network services, and bundled `silverd` supervision.
 
 ## Build
 
