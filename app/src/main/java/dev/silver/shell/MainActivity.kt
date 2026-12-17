@@ -133,6 +133,19 @@ fun ShellScreen(
     val running by NativeRuntime.running.collectAsStateWithLifecycle()
     val log by NativeRuntime.log.collectAsStateWithLifecycle()
     val session by NativeRuntime.sessionName.collectAsStateWithLifecycle()
+    var restrictedNetwork by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            restrictedNetwork = runCatching {
+                android.provider.Settings.Global.getInt(
+                    context.contentResolver,
+                    "restricted_networking_mode",
+                    0,
+                ) != 0
+            }.getOrDefault(false)
+            delay(2000)
+        }
+    }
     val logState = rememberLazyListState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -331,6 +344,29 @@ fun ShellScreen(
                 }
             }
 
+            if (restrictedNetwork) {
+                ElevatedCard(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            "Restricted networking mode is ON",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            "Android will deny guest socket() calls (dns, wget, ping to hosts). " +
+                                "For a network test temporarily run: adb shell settings put global " +
+                                "restricted_networking_mode 0, then restore it to 1 afterwards.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             ElevatedCard(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     state = logState,
@@ -378,6 +414,36 @@ fun ShellScreen(
                     enabled = running && command.isNotBlank(),
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "net",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                listOf(
+                    "ping 10.0.2.2",
+                    "dns example.com",
+                    "wget http://example.com",
+                    "ifconfig",
+                ).forEach { item ->
+                    TextButton(
+                        onClick = { sendCommand(item) },
+                        enabled = running,
+                    ) {
+                        Text(
+                            item,
+                            maxLines = 1,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
                 }
             }
             if (history.isNotEmpty()) {

@@ -43,7 +43,11 @@ with the debug APK installed via `adb install -r`:
   and `Copy` publish it via MediaStore into `Download/WerewolfOS/` as
   `silver-*.txt` (shown in the system Files/Documents app).
 - Recent commands are remembered in `silver_ui` prefs and shown as one-tap
-  chips under the command box.
+  chips under the command box; a fixed `net` row offers `ping 10.0.2.2`,
+  `dns example.com`, `wget http://example.com` and `ifconfig` shortcuts.
+- When Android's global Restricted networking mode is enabled, the UI shows a
+  warning card explaining that guest `socket()` calls will be denied and how
+  to temporarily disable/restore the setting for network tests.
 - `skernel` bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info, memory info (v1/v2), health,
   host-backed SFS/fs syscalls (open/read/write/create/mkdir/unlink/rmdir/
