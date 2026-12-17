@@ -82,10 +82,16 @@ with the debug APK installed via `adb install -r`:
   `SYS_UART_INFO` (`skernel-0.8` reports no host PL011), exits
   `STATUS_NOT_APPLICABLE`, and `silverd` parks it as
   `howler not present on this platform; disabled` (`svc`: `howler down
-  restarts 0`) instead of retrying forever.
-  Not yet bundled: `net_driver`, `net_server` (their binaries are absent from
-  the app assets; `svc` shows them down with retry backoff). Broadcast and
-  host network services are still future work.
+  restarts 0`) instead of retrying forever. The same applies to the packaged
+  virtio-net driver (program 12): `SYS_PCI_READ`/`SYS_PCI_WRITE`
+  (`skernel-0.10`) report no PCIe ECAM window, the native `net_driver` prints
+  `VIRTIO-NET NOT FOUND`, exits `STATUS_NOT_APPLICABLE`, and `silverd` parks
+  both `net_driver` and its dependent `net_server` with zero restarts.
+  Verified settled `svc` state: `scout`/`howl` running, `net_driver`,
+  `net_server`, `howler` down with `restarts 0`; `ps` shows only
+  `silverd`, `scout`, `howl`.
+  A real host-backed network bridge (actual TCP/UDP services) is still future
+  work, as are broadcast services.
 
 ## Build
 
@@ -144,7 +150,7 @@ VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
 ```
 runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
 app/src/main/assets/silver/silvershell static Silver shell asset
-app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout,howler}  spawned ELFs
+app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout,net_driver,howler}  spawned ELFs
 app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
 app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
 tools/build-skernel.sh                 rebuilds libskernel.so

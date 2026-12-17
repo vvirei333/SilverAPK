@@ -26,9 +26,9 @@ object NativeRuntime {
     private const val ASSET_DIR = "silver"
     private const val SHELL_ASSET = "silvershell"
     private val PROGRAM_ASSETS = listOf(
-        "ls", "cat", "echo", "say", "utils", "sl", "silverd", "scout", "howler",
+        "ls", "cat", "echo", "say", "utils", "sl", "silverd", "scout", "net_driver", "howler",
     )
-    private const val RUNTIME_VERSION = "skernel-0.8"
+    private const val RUNTIME_VERSION = "skernel-0.10"
     private const val MAX_LOG_LINES = 4000
 
     val log = MutableStateFlow<List<String>>(emptyList())

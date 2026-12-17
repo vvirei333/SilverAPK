@@ -83,6 +83,9 @@
 #define SYS_WAIT_EVENT 41
 #define SYS_CAP_GET_TASK_ID 60
 #define SYS_CAP_GRANT 61
+#define SYS_ALLOC_DMA 67
+#define SYS_PCI_READ 68
+#define SYS_PCI_WRITE 69
 #define SYS_SPAWN_PATH 70
 #define SYS_MEMINFO_V2 85
 #define SYS_HEALTH 86
@@ -761,6 +764,12 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
     case SYS_UART_INFO:
         /* No PL011/GENI/NS16550 console range is exposed to the guest; the
            runtime console is the app process's own stdin/stdout pipe. */
+        return SILVER_SYSCALL_ERROR;
+    case SYS_PCI_READ:
+    case SYS_PCI_WRITE:
+        /* No PCIe ECAM window is mapped in the app sandbox, so the native
+           virtio-net driver's probe sees an empty bus and exits
+           STATUS_NOT_APPLICABLE instead of retrying forever. */
         return SILVER_SYSCALL_ERROR;
     case SYS_CONSOLE_SET:
         return 0;
