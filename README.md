@@ -42,24 +42,26 @@ with the debug APK installed via `adb install -r`:
   `silver-*.txt` (shown in the system Files/Documents app).
 - Recent commands are remembered in `silver_ui` prefs and shown as one-tap
   chips under the command box.
-- `skernel` currently bridges: print/klog/print-dec/print-hex, sleep, uptime,
+- `skernel` bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info, memory info (v1/v2), health,
-  register/unregister/lookup (single-process stubs), task-list/receive (stubs),
-  and reports unsupported syscalls instead of faking them.
-
-Implemented next: host-backed SFS/fs syscalls (open/read/write/create/mkdir/
-unlink/rmdir/rename/replace/chdir/getcwd/read_dir/usage) mapped to the app
-sandbox root, plus a fork-based spawn bridge. The shell now runs packaged
-utility ELFs (`ls`, `cat`, `echo`, `say`, `utils`, `sl`) as ordinary child
-processes of `libskernel.so`; `run <path>` loads another Silver ELF from SFS.
-Verified on device: `ls`, `cat`, `echo`, `say`, `seq`, `head`, `tail`, `wc`,
-`grep`, `cp`, `find`, `sl`, shell redirection (`>`/`>>`), and external
-`run /sfs/hello` (`Hello from ELF!`). Basic nameservice/IPC is implemented
-over a shared MAP_SHARED table: `register`/`unregister`/`lookup`, `send`/
-`receive` mailbox with sender identity, and `task_list`/`task_alive`; verified
-with an ELF probe (`IPC OK!`: register, lookup self + parent `howl`, send and
-receive a message). Not yet implemented: blocking IPC timeouts/broadcast,
-network services, and bundled `silverd` supervision.
+  host-backed SFS/fs syscalls (open/read/write/create/mkdir/unlink/rmdir/
+  rename/replace/chdir/getcwd/read_dir/usage) mapped to the app sandbox root,
+  fork-based spawn (`spawn`/`spawn_path`/`spawn_args`, wait/kill/console), and
+  shared nameservice/mailbox IPC (register/unregister/lookup, send/try_send,
+  receive with Silver tick timeouts, task_list/task_alive). Unsupported
+  syscalls report an error instead of being faked.
+- The shell runs packaged utility ELFs (`ls`, `cat`, `echo`, `say`, `utils`,
+  `sl`) as ordinary child processes of `libskernel.so`; `run <path>` loads
+  another Silver ELF from SFS.
+  Verified on device: `ls`, `cat`, `echo`, `say`, `seq`, `head`, `tail`, `wc`,
+  `grep`, `cp`, `find`, `sl`, shell redirection (`>`/`>>`), and external
+  `run /sfs/hello` (`Hello from ELF!`).
+- Nameservice/IPC uses a shared MAP_SHARED table: `register`/`unregister`/
+  `lookup`, `send`/`receive` mailbox with sender identity and timeout ticks,
+  and `task_list`/`task_alive`; verified in the APK with an ELF probe
+  (`IPC OK!`: register, lookup self + parent `howl`, send and receive a
+  message). Not yet implemented: broadcast, network services, and bundled
+  `silverd` supervision.
 
 ## Build
 

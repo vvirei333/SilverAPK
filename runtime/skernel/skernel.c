@@ -351,6 +351,40 @@ static uint64_t ipc_send_message(uint64_t target, const struct ipc_message *msg)
     return 0;
 }
 
+/* Mirrors the in-kernel Silver mailbox: a_ms==0 polls, a_ms==~0 waits
+   without a deadline, any other value is a timeout in 10 ms ticks. A message
+   already queued wins over an expired deadline. */
+static uint64_t ipc_receive_message(uint64_t buffer, uint64_t timeout_ticks) {
+    if (!ipc_state) return IPC_SYSCALL_ERROR;
+    ipc_ensure_self();
+    struct ipc_task *task = ipc_find_pid((uint64_t)getpid());
+    if (!task) return IPC_SYSCALL_ERROR;
+    int infinite = timeout_ticks == ~0ULL;
+    uint64_t deadline = 0;
+    if (!infinite) {
+        uint64_t now = now_ns();
+        uint64_t wait_ns = timeout_ticks > (~0ULL / 10000000ULL)
+                               ? (~0ULL / 2)
+                               : timeout_ticks * 10000000ULL;
+        deadline = wait_ns > ~0ULL - now ? ~0ULL : now + wait_ns;
+    }
+    for (;;) {
+        if (task->head != task->tail) {
+            struct ipc_message msg = task->mailbox[task->tail];
+            task->tail = (task->tail + 1) % IPC_MAILBOX_DEPTH;
+            memcpy((void *)(uintptr_t)buffer, &msg, sizeof(msg));
+            return 0;
+        }
+        if (!infinite) {
+            if (timeout_ticks == 0 || now_ns() >= deadline) return IPC_SYSCALL_TIMEOUT;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 1000000L; /* 1 ms poll keeps host CPU use low */
+        nanosleep(&ts, NULL);
+    }
+}
+
 static int remember_child(pid_t pid) {
     for (int i = 0; i < 64; i++) {
         if (child_pids[i] == 0) {
@@ -563,17 +597,9 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         memcpy(&msg, (const void *)(uintptr_t)a1, sizeof(msg));
         return ipc_send_message(a0, &msg);
     }
-    case SYS_RECEIVE: {
+    case SYS_RECEIVE:
         if (!guest_range_ok(a0, sizeof(struct ipc_message))) return IPC_SYSCALL_ERROR;
-        ipc_ensure_self();
-        struct ipc_task *task = ipc_find_pid((uint64_t)getpid());
-        if (!task) return IPC_SYSCALL_ERROR;
-        if (task->head == task->tail) return IPC_SYSCALL_TIMEOUT;
-        struct ipc_message msg = task->mailbox[task->tail];
-        task->tail = (task->tail + 1) % IPC_MAILBOX_DEPTH;
-        memcpy((void *)(uintptr_t)a0, &msg, sizeof(msg));
-        return 0;
-    }
+        return ipc_receive_message(a0, a1);
     case SYS_TASK_LIST: {
         if (a1 == 0) return 0;
         uint64_t info[64 * 4];
