@@ -1,55 +1,54 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="SilverAPK — an Android host for WerewolfOS" width="100%">
+  <img src="assets/banner.svg" alt="SilverAPK — native Silver/WerewolfOS runtime for Android" width="100%">
 </p>
 
 <p align="center">
   <img alt="Platform: Android arm64" src="https://img.shields.io/badge/platform-Android%20arm64-3ddc84?style=flat-square&logo=android&logoColor=white">
-  <img alt="VM: crosvm + Gunyah" src="https://img.shields.io/badge/VM-crosvm%20%2B%20Gunyah-475569?style=flat-square">
-  <img alt="Guest: RAM-only" src="https://img.shields.io/badge/guest-RAM--only-334155?style=flat-square">
+  <img alt="Runtime: native, no VM" src="https://img.shields.io/badge/runtime-native%20%2F%20no%20VM-475569?style=flat-square">
+  <img alt="Guest: Silver ELF" src="https://img.shields.io/badge/guest-Silver%20ELF-334155?style=flat-square">
   <img alt="Status: prototype" src="https://img.shields.io/badge/status-prototype-d97706?style=flat-square">
 </p>
 
 <h1 align="center">SilverAPK</h1>
 
-<p align="center"><em>A rooted-Android host for the WerewolfOS microkernel — no partition written, the guest lives in RAM.</em></p>
+<p align="center"><em>Own iDroid-style native Silver stack on Android — no VM, no hypervisor, no root.</em></p>
 
-Android app that hosts the WerewolfOS project on a rooted ARM64 device: it
-starts the Silver microkernel and the full OS inside a `crosvm + Gunyah` VM,
-downloads verified firmware from GitHub Releases, and collects the host
-device profile that the kernel and OS need.
+SilverAPK runs unmodified static **Silver/WerewolfOS** ELF userland natively
+inside an ordinary Android app sandbox. It is not a virtual machine: there is
+no crosvm, no Gunyah/KVM, no guest kernel boot and no partition image. The APK
+starts a normal child process (`libskernel.so`) from its own
+`nativeLibraryDir`; that helper loads the static Silver ELF at a low virtual
+address, installs a seccomp-BPF filter that traps Silver `svc #0` calls coming
+from guest code, and bridges them to the Android host.
 
-No partition is written. Android keeps running; the guest lives in RAM.
+Runtime/Bionic code stays in high VA and keeps using Android's own Linux
+syscalls. Guest code lives at `0x40000000…` with a dedicated stack at
+`0x60000000`, so the trap can distinguish the two without a hypervisor.
 
-## Features
+## What works today (2026-12-17)
 
-- **Boot menu** — Silver kernel, Silver + toolbox, WerewolfOS (SFS, Linux ABI,
-  Denial) and the hosted XNU / OneiOS payload.
-- **Gunyah runner** — a foreground root service starts the staged crosvm with
-  `--hypervisor gunyah`, hugepages and the documented `prepare-lend-mthp`
-  preparation. Serial output is streamed into the app and can be exported.
-- **Firmware manager** — fetches `manifest.json` from GitHub Releases, checks
-  SHA-256 and size, and installs images under
-  `Android/data/dev.silver.shell/files/firmware/`.
-- **Device profile** — after an explicit first-launch consent, collects SoC,
-  kernel, memory map, live FDT, PCI/platform devices, interrupts, kernel
-  classes and GPU info. Stored locally, shareable as JSON, deletable at any
-  time (deleting also forgets consent).
-- **GPU pack** — detects the Adreno model and stages a verified `gpu.json`
-  pack for future guest rendering.
-- **Material 3 Expressive** UI; technical paths stay under Advanced.
+Verified on a Realme GT Neo 5 (`2c0f09d9`, Android 16 GSI `tdgsi_arm64_ab-user`)
+with the debug APK installed via `adb install -r`:
 
-## Requirements
+- `me.weishu.kernelsu`/root is **not** required; the shell runs as the app UID
+  (`u0_a367`) with Android app seccomp mode 2.
+- `NativeRuntime` stages `silvershell` from the APK asset into the app's
+  `files/silver/` directory and launches `libskernel.so <silvershell>`.
+- `silvershell` boots to its fastfetch banner (`WerewolfOS 1.0.3`,
+  `Silver Microkernel 1.0.3`, `Platform: Android host / SilverAPK native`) and
+  the `howl ready. Type 'help' for commands.` prompt.
+- Typed/forwarded input works: `am start ... --ez autostart true --es command help`
+  produced the full Howl command list in `adb logcat -s SilverAPK`.
+- `skernel` currently bridges: print/klog/print-dec/print-hex, sleep, uptime,
+  read (stdin), exit, whoami, platform-info, memory info (v1/v2), health,
+  register/unregister/lookup (single-process stubs), task-list/receive (stubs),
+  and reports unsupported syscalls instead of faking them.
 
-| | |
-|---|---|
-| Device | ARM64 Android with `/dev/gunyah` (VM path) |
-| Android | 14+ (API 34), tested on 16 / API 36 |
-| Root | Magisk / KernelSU `su` |
-| Hypervisor | Qualcomm Gunyah, kernel 6.1+ |
-| crosvm | staged under `/data/local/tmp/silver/usr` |
-
-Root is required for the VM path. The device profile only runs after the
-first-launch warning; no account, IMEI or serial number is read.
+Not yet implemented: multi-process task spawning (`spawn`/`bg`/`wait`),
+IPC/mailbox delivery, SFS/fs syscalls (`ls`, `cat`, `run`, files), network
+services, and bundled `silverd` supervision. The shell runs as a single native
+guest process. The legacy VM/root code files remain in the tree for reference
+but are no longer wired into the UI or manifest.
 
 ## Build
 
@@ -61,49 +60,57 @@ export ANDROID_HOME=/path/to/android-sdk   # compileSdk 37.1, build-tools 37
 
 APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
-Versions: AGP 9.3.1, Gradle 9.5.1, Kotlin 2.2.20, Compose BOM 2026.12.00,
-Material3 1.5.0.
+The native bridge and Silver shell asset are packaged from the repo:
 
-## Release payloads
+```
+runtime/skernel/skernel.c              seccomp/ELF bridge source
+app/src/main/jniLibs/arm64-v8a/libskernel.so   built PIE executable
+app/src/main/assets/silver/silvershell         static Silver shell ELF
+tools/build-skernel.sh                 rebuild libskernel.so with an NDK clang
+```
 
-Two manifests are expected on the latest GitHub Release:
+Rebuild the bridge after editing `skernel.c`:
 
-- `manifest.json` — kernel/OS images (`firmware/README.md`)
-- `gpu.json` — Adreno GPU pack (`firmware/gpu.example.json`)
+```sh
+ANDROID_NDK_HOME=/path/to/ndk tools/build-skernel.sh
+```
 
-Both are verified before use. Until a release exists the app reports the HTTP
-error and stages nothing.
+`libskernel.so` is a PIE executable renamed to `.so` so Android extracts it to
+`nativeLibraryDir`; `packaging.jniLibs.useLegacyPackaging = true` keeps it as a
+real executable file for `ProcessBuilder`.
+
+Test on a connected device:
+
+```sh
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb logcat -c
+adb shell am start -n dev.silver.shell/.MainActivity \
+  --ez autostart true --es command help
+adb logcat -d -s SilverAPK:I
+```
 
 ## Safety
 
-Gunyah is sensitive to repeated or unprepared launches. The runner refuses a
-second crosvm, refuses the unsafe FDT dump path and defaults to 512 MB. A
-failed launch can end in a firmware crashdump; Android and the partitions are
-not modified by the app, but save your work first.
-
-## Status (2026-12-07)
-
-- The Silver kernel reaches `kernel_main` and its early console inside the
-  Gunyah VM (NS16550A at `0x3f8`, generic FDT probe, GICv3 from the live tree).
-- Remaining blocker: the FDT at `0x80200000` is outside the shared RAM window
-  and reads are flaky; virtio-pci/ITS and virtio-blk come after that.
-- Device profile and Adreno pack staging are implemented; no GPU pack release
-  has been published yet.
+No partition is written or read for flashing, no root shell is used, and no
+VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
+`Stop` kills the child process.
 
 ## Related repositories
 
-- [WerewolfOS](https://github.com/vvirei333/WerewolfOS) — distribution, board
-  data and RAM-only boot images.
-- [Silver-microkernel](https://github.com/vvirei333/Silver-microkernel) —
-  the kernel itself (git submodule of the distribution).
+- [WerewolfOS](https://github.com/vvirei333/WerewolfOS) — OS, Silver kernel
+  userspace, GSI/QEMU bring-up docs and platform profiles.
+- [Silver-microkernel](https://github.com/vvirei333/Silver-microkernel) — the
+  kernel itself.
 
 ## Layout
 
 ```
-app/src/main/java/dev/silver/shell/   UI, service, runner, profile, firmware
-app/src/main/assets/run-silver-vm.sh  on-device VM contract
-firmware/                             manifest schema and examples
-.github/workflows/release.yml         tag build + APK upload
+runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
+app/src/main/assets/silver/silvershell static Silver shell asset
+app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
+app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
+tools/build-skernel.sh                 rebuilds libskernel.so
+legacy: Firmware.kt, Vm.kt, VmService.kt, Gpu.kt, DeviceProfile.kt
 ```
 
 ## License

@@ -1,0 +1,145 @@
+package dev.silver.shell
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.OutputStream
+import java.util.concurrent.TimeUnit
+
+/**
+ * Native, no-VM Silver runtime host.
+ *
+ * `libskernel.so` is a PIE helper packaged in the APK's nativeLibraryDir. It
+ * loads a static Silver ELF at low VA and intercepts its Silver `svc #0`
+ * calls with a seccomp SIGSYS bridge; Bionic/runtime code stays in high VA,
+ * so Android's own Linux syscalls keep working. The guest process is an
+ * ordinary child of the app sandbox — no crosvm/Gunyah and no root needed.
+ */
+object NativeRuntime {
+    private const val TAG = "SilverAPK"
+    private const val ASSET_DIR = "silver"
+    private const val SHELL_ASSET = "silvershell"
+    private const val RUNTIME_VERSION = "skernel-0.2"
+    private const val MAX_LOG_LINES = 4000
+
+    val log = MutableStateFlow<List<String>>(emptyList())
+    val running = MutableStateFlow(false)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var process: Process? = null
+    private var writer: OutputStream? = null
+
+    private val ansi = Regex("\u001B(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\u0007]*(?:\u0007|\u001B\\\\)|[()][A-Z0-9])")
+
+    fun append(line: String) {
+        val clean = sanitize(line)
+        if (clean.isEmpty()) return
+        Log.i(TAG, clean.take(1000))
+        log.update { previous -> (previous + clean).takeLast(MAX_LOG_LINES) }
+    }
+
+    fun clear() {
+        log.value = emptyList()
+    }
+
+    fun skernelFile(context: Context): File =
+        File(context.applicationInfo.nativeLibraryDir, "libskernel.so")
+
+    fun shellFile(context: Context): File = File(
+        File(context.filesDir, "silver").apply { mkdirs() },
+        SHELL_ASSET,
+    )
+
+    fun prepare(context: Context): Result<Pair<File, File>> = runCatching {
+        val skernel = skernelFile(context)
+        if (!skernel.isFile) error("libskernel.so is missing from nativeLibraryDir")
+        if (!skernel.canExecute()) skernel.setExecutable(true)
+
+        val shell = shellFile(context)
+        val asset = context.assets.open("$ASSET_DIR/$SHELL_ASSET")
+        val marker = File(shell.parentFile, ".$SHELL_ASSET.version")
+        if (!shell.isFile || !marker.isFile || marker.readText() != RUNTIME_VERSION) {
+            val part = File(shell.parentFile, "$SHELL_ASSET.part")
+            asset.use { input -> part.outputStream().use { output -> input.copyTo(output) } }
+            if (shell.exists()) shell.delete()
+            if (!part.renameTo(shell)) error("cannot stage Silver shell binary")
+            marker.writeText(RUNTIME_VERSION)
+        }
+        shell.setReadable(true, true)
+        skernel to shell
+    }
+
+    fun start(context: Context) {
+        if (process?.isAlive == true) return
+        clear()
+        running.value = true
+        scope.launch {
+            try {
+                val (skernel, shell) = prepare(context).getOrThrow()
+                append("native: launching Silver userspace (skernel, no VM)")
+                append("native: ${shell.absolutePath}")
+                val builder = ProcessBuilder(skernel.absolutePath, shell.absolutePath)
+                    .directory(context.filesDir)
+                    .redirectErrorStream(true)
+                val started = builder.start()
+                process = started
+                writer = started.outputStream
+                append("[started]")
+                val reader = Thread({
+                    runCatching {
+                        started.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                            lines.forEach { append(it) }
+                        }
+                    }.onFailure { append("reader: ${it.message}") }
+                }, "silver-runtime-reader")
+                reader.isDaemon = true
+                reader.start()
+                val code = started.waitFor()
+                append("[exit $code]")
+            } catch (throwable: Throwable) {
+                append("error: ${throwable.message ?: throwable.javaClass.simpleName}")
+            } finally {
+                runCatching { writer?.close() }
+                writer = null
+                process = null
+                running.value = false
+            }
+        }
+    }
+
+    /** Sends one line to the guest shell. Returns false when not running. */
+    fun send(line: String): Boolean {
+        val out = writer ?: return false
+        return runCatching {
+            out.write((line.trimEnd('\r', '\n') + "\r").toByteArray(Charsets.UTF_8))
+            out.flush()
+            append("howl> $line")
+            true
+        }.getOrDefault(false)
+    }
+
+    fun stop() {
+        val current = process
+        process = null
+        running.value = false
+        runCatching { writer?.close() }
+        writer = null
+        if (current != null) {
+            current.destroy()
+            if (!current.waitFor(500, TimeUnit.MILLISECONDS)) current.destroyForcibly()
+        }
+    }
+
+    private fun sanitize(raw: String): String {
+        val noAnsi = raw.replace(ansi, "")
+        // Terminal clear/redraw sequences collapse to nothing; carriage returns
+        // would only hide progress or duplicate the same line in a log.
+        return noAnsi.replace("\r", "").trimEnd()
+    }
+}

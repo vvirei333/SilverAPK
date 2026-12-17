@@ -44,6 +44,12 @@ android {
     }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        // libskernel.so is launched with ProcessBuilder, so it must exist as a
+        // real executable file in nativeLibraryDir instead of living only in
+        // the APK zip.
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 
