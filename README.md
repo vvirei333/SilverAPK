@@ -47,12 +47,14 @@ with the debug APK installed via `adb install -r`:
 
 Implemented next: host-backed SFS/fs syscalls (open/read/write/create/mkdir/
 unlink/rmdir/rename/replace/chdir/getcwd/read_dir/usage) mapped to the app
-sandbox root, so shell redirection and file commands work. Utility ELFs
-(`ls`, `cat`, `echo`, `say`, `utils`, `sl`) are packaged as assets for the
-upcoming spawn bridge. Not yet implemented: multi-process task spawning
-(`spawn`/`bg`/`wait`), IPC/mailbox delivery, network services, and bundled
-`silverd` supervision. The shell currently runs as a single native guest
-process.
+sandbox root, plus a fork-based spawn bridge. The shell now runs packaged
+utility ELFs (`ls`, `cat`, `echo`, `say`, `utils`, `sl`) as ordinary child
+processes of `libskernel.so`; `run <path>` loads another Silver ELF from SFS.
+Verified on device: `ls`, `cat`, `echo`, `say`, `seq`, `head`, `tail`, `wc`,
+`grep`, `cp`, `find`, `sl`, shell redirection (`>`/`>>`), and external
+`run /sfs/hello` (`Hello from ELF!`). Not yet implemented: background task
+table/IPC/mailbox delivery, network services, and bundled `silverd`
+supervision.
 
 ## Build
 
@@ -111,7 +113,7 @@ VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
 ```
 runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
 app/src/main/assets/silver/silvershell static Silver shell asset
-app/src/main/assets/silver/{ls,cat,echo,say,utils,sl}  test utilities (spawn next)
+app/src/main/assets/silver/{ls,cat,echo,say,utils,sl}  spawned utility ELFs
 app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
 app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
 tools/build-skernel.sh                 rebuilds libskernel.so

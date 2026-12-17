@@ -25,7 +25,8 @@ object NativeRuntime {
     private const val TAG = "SilverAPK"
     private const val ASSET_DIR = "silver"
     private const val SHELL_ASSET = "silvershell"
-    private const val RUNTIME_VERSION = "skernel-0.3"
+    private val PROGRAM_ASSETS = listOf("ls", "cat", "echo", "say", "utils", "sl")
+    private const val RUNTIME_VERSION = "skernel-0.4"
     private const val MAX_LOG_LINES = 4000
 
     val log = MutableStateFlow<List<String>>(emptyList())
@@ -59,6 +60,9 @@ object NativeRuntime {
         SHELL_ASSET,
     )
 
+    fun programsDir(context: Context): File =
+        File(File(context.filesDir, "silver"), "progs").apply { mkdirs() }
+
     fun prepare(context: Context): Result<Pair<File, File>> = runCatching {
         val skernel = skernelFile(context)
         if (!skernel.isFile) error("libskernel.so is missing from nativeLibraryDir")
@@ -75,6 +79,22 @@ object NativeRuntime {
             marker.writeText(RUNTIME_VERSION)
         }
         shell.setReadable(true, true)
+
+        val programs = programsDir(context)
+        val progMarker = File(programs.parentFile, ".programs.version")
+        if (!progMarker.isFile || progMarker.readText() != RUNTIME_VERSION) {
+            PROGRAM_ASSETS.forEach { name ->
+                val target = File(programs, name)
+                val part = File(programs, "$name.part")
+                context.assets.open("$ASSET_DIR/$name").use { input ->
+                    part.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (target.exists()) target.delete()
+                if (!part.renameTo(target)) error("cannot stage Silver utility $name")
+                target.setReadable(true, true)
+            }
+            progMarker.writeText(RUNTIME_VERSION)
+        }
         skernel to shell
     }
 
@@ -106,6 +126,7 @@ object NativeRuntime {
                     .directory(context.filesDir)
                     .redirectErrorStream(true)
                 builder.environment()["SKERNEL_ROOT"] = root.absolutePath
+                builder.environment()["SKERNEL_PROGS"] = programsDir(context).absolutePath
                 val started = builder.start()
                 process = started
                 writer = started.outputStream

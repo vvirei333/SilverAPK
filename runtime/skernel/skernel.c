@@ -25,6 +25,8 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <ucontext.h>
@@ -106,9 +108,19 @@ struct silver_fs_usage {
     uint64_t blocks;
 };
 
+#define SILVER_GUEST_STACK_BASE 0x60000000ULL
+#define SILVER_GUEST_STACK_SIZE (2ULL * 1024 * 1024)
+
 static uint64_t start_ns;
 static char guest_cwd[SILVER_PATH_MAX];
 static char host_root[1024];
+static char progs_dir[1024];
+static char guest_args[256];
+static uint64_t guest_map_lo = ~0ULL;
+static uint64_t guest_map_hi = 0;
+static pid_t child_pids[64];
+
+static int load_guest(const char *path, uint64_t *entry_out, uint64_t *sp_out);
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -215,7 +227,10 @@ static void init_vfs_root(void) {
     mkdir(sub, 0755);
     snprintf(sub, sizeof(sub), "%s/tmp", host_root);
     mkdir(sub, 0755);
+    const char *progs = getenv("SKERNEL_PROGS");
+    snprintf(progs_dir, sizeof(progs_dir), "%s", (progs && *progs) ? progs : "progs");
     snprintf(guest_cwd, sizeof(guest_cwd), "/");
+    guest_args[0] = '\0';
 }
 
 static int fs_usage_walk(const char *host, int depth, struct silver_fs_usage *usage) {
@@ -244,11 +259,108 @@ static int fs_usage_walk(const char *host, int depth, struct silver_fs_usage *us
     return 0;
 }
 
+static int remember_child(pid_t pid) {
+    for (int i = 0; i < 64; i++) {
+        if (child_pids[i] == 0) {
+            child_pids[i] = pid;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int child_known(pid_t pid) {
+    for (int i = 0; i < 64; i++) {
+        if (child_pids[i] == pid) return 1;
+    }
+    return 0;
+}
+
+static void forget_child(pid_t pid) {
+    for (int i = 0; i < 64; i++) {
+        if (child_pids[i] == pid) child_pids[i] = 0;
+    }
+}
+
+static const char *program_image_name(uint64_t program) {
+    switch (program) {
+    case 5: return "ls";
+    case 6: return "cat";
+    case 7: return "echo";
+    case 8: return "say";
+    case 9: return "sl";
+    case 19: return "utils";
+    default: return NULL;
+    }
+}
+
+/* Forks a normal child process, replaces its low-VA guest image with the
+   selected static Silver ELF, and resumes that ELF through the inherited
+   SIGSYS return path. The parent keeps the shell state. */
+static uint64_t spawn_image(const char *path, uint64_t argument, const char *args,
+                            struct sigcontext *sc) {
+    if (access(path, R_OK) != 0) return SILVER_SYSCALL_ERROR;
+    if (strlen(args) >= sizeof(guest_args)) return SILVER_SYSCALL_ERROR;
+
+    pid_t pid = fork();
+    if (pid < 0) return SILVER_SYSCALL_ERROR;
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() == 1) _exit(127);
+        uint64_t old_lo = guest_map_lo;
+        uint64_t old_hi = guest_map_hi;
+        if (old_hi > old_lo) {
+            munmap((void *)(uintptr_t)old_lo, (size_t)(old_hi - old_lo));
+        }
+        munmap((void *)(uintptr_t)SILVER_GUEST_STACK_BASE, SILVER_GUEST_STACK_SIZE);
+        snprintf(guest_args, sizeof(guest_args), "%s", args);
+        uint64_t entry = 0, sp = 0;
+        if (load_guest(path, &entry, &sp) != 0) _exit(127);
+        for (int i = 1; i <= 30; i++) sc->regs[i] = 0;
+        sc->sp = sp;
+        sc->pc = entry;
+        return argument;
+    }
+    if (!remember_child(pid)) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return SILVER_SYSCALL_ERROR;
+    }
+    return (uint64_t)pid;
+}
+
+static uint64_t spawn_program(uint64_t program, uint64_t argument, const char *args,
+                              struct sigcontext *sc) {
+    const char *name = program_image_name(program);
+    if (!name) return SILVER_SYSCALL_ERROR;
+    char path[1400];
+    if (snprintf(path, sizeof(path), "%s/%s", progs_dir, name) >= (int)sizeof(path))
+        return SILVER_SYSCALL_ERROR;
+    return spawn_image(path, argument, args, sc);
+}
+
+static uint64_t wait_child(uint64_t cap) {
+    if (cap == 0 || cap > 0x7fffffffULL) return SILVER_SYSCALL_ERROR;
+    pid_t pid = (pid_t)cap;
+    if (!child_known(pid)) return SILVER_SYSCALL_ERROR;
+    int status = 0;
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) return SILVER_SYSCALL_ERROR;
+    forget_child(pid);
+    if (WIFEXITED(status)) return (uint64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (uint64_t)(128 + WTERMSIG(status));
+    return SILVER_SYSCALL_ERROR;
+}
+
 static uint64_t handle_silver_syscall(struct sigcontext *sc) {
     uint64_t nr = sc->regs[8];
     uint64_t a0 = sc->regs[0];
     uint64_t a1 = sc->regs[1];
     uint64_t a2 = sc->regs[2];
+    uint64_t a3 = sc->regs[3];
 
     switch (nr) {
     case SYS_PRINT:
@@ -343,6 +455,45 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         return 0;
     case SYS_RECEIVE:
         return ~1ULL; /* SYSCALL_TIMEOUT */
+    case SYS_SPAWN_PATH: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0)
+            return SILVER_SYSCALL_ERROR;
+        return spawn_image(host, 0, "", sc);
+    }
+    case SYS_SPAWN:
+        return spawn_program(a0, a1, "", sc);
+    case SYS_SPAWN_ARGS:
+    case SYS_SPAWN_ARGS_CONSOLE: {
+        char args[193];
+        if (a3 > 192) return SILVER_SYSCALL_ERROR;
+        if (a3 > 0 && !guest_range_ok(a2, a3)) return SILVER_SYSCALL_ERROR;
+        if (a3 > 0) memcpy(args, (const void *)(uintptr_t)a2, (size_t)a3);
+        args[a3] = '\0';
+        return spawn_program(a0, a1, args, sc);
+    }
+    case SYS_ARGS: {
+        size_t len = strlen(guest_args);
+        if (len > a1) return SILVER_SYSCALL_ERROR;
+        if (len > 0 && !guest_range_ok(a0, len)) return SILVER_SYSCALL_ERROR;
+        if (len > 0) memcpy((void *)(uintptr_t)a0, guest_args, len);
+        return (uint64_t)len;
+    }
+    case SYS_WAIT:
+    case SYS_WAIT_EVENT:
+        return wait_child(a0);
+    case SYS_CAP_GET_TASK_ID:
+        return a0;
+    case SYS_CONSOLE_SET:
+        return 0;
+    case SYS_TASK_ALIVE:
+        return child_known((pid_t)a0) ? 1 : 0;
+    case SYS_KILL: {
+        if (a0 == 0 || a0 > 0x7fffffffULL) return SILVER_SYSCALL_ERROR;
+        pid_t pid = (pid_t)a0;
+        if (!child_known(pid)) return SILVER_SYSCALL_ERROR;
+        return kill(pid, SIGKILL) == 0 ? 0 : SILVER_SYSCALL_ERROR;
+    }
     case SYS_FS_OPEN: {
         if ((a1 & ~3ULL) != 0 || ((a1 & 2ULL) != 0 && (a1 & 1ULL) == 0))
             return SILVER_SYSCALL_ERROR;
@@ -614,6 +765,8 @@ static int load_guest(const char *path, uint64_t *entry_out, uint64_t *sp_out) {
         return -1;
     }
 
+    guest_map_lo = ~0ULL;
+    guest_map_hi = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
         const Elf64_Phdr *ph = (const Elf64_Phdr *)(phbuf + (size_t)i * eh.e_phentsize);
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
@@ -629,6 +782,8 @@ static int load_guest(const char *path, uint64_t *entry_out, uint64_t *sp_out) {
             close(fd);
             return -1;
         }
+        if (lo < guest_map_lo) guest_map_lo = lo;
+        if (hi > guest_map_hi) guest_map_hi = hi;
         void *map = mmap((void *)(uintptr_t)lo, (size_t)span,
                          PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -663,8 +818,8 @@ static int load_guest(const char *path, uint64_t *entry_out, uint64_t *sp_out) {
 
     /* Give the guest its own low-VA stack so runtime/Bionic stack use does
        not collide with later syscall delivery. */
-    uint64_t stack_base = 0x60000000ULL;
-    uint64_t stack_size = 2ULL * 1024 * 1024;
+    uint64_t stack_base = SILVER_GUEST_STACK_BASE;
+    uint64_t stack_size = SILVER_GUEST_STACK_SIZE;
     void *stack = mmap((void *)(uintptr_t)stack_base, (size_t)stack_size,
                        PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
