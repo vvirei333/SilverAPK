@@ -1,5 +1,10 @@
 package dev.silver.shell
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -8,6 +13,9 @@ import android.graphics.Paint
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.Toast
+import android.os.Handler
+import android.os.Looper
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -49,6 +57,9 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var bitmap: Bitmap? = null
     private var lastTouchX = -1f
     private var lastTouchY = -1f
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var notifyId = 4200
+    private var channelReady = false
 
     init {
         holder.addCallback(this)
@@ -93,6 +104,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     drawFrame(canvas)
                     frame++
                 }
+                processCommands()
             } catch (_: Throwable) {
             } finally {
                 if (canvas != null) runCatching { holder.unlockCanvasAndPost(canvas) }
@@ -111,6 +123,82 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             } catch (_: InterruptedException) {
                 break
             }
+        }
+    }
+
+    private fun processCommands() {
+        val buf = shared ?: return
+        synchronized(lock) {
+            val head = buf.getInt(CMD_OFF)
+            var tail = buf.getInt(CMD_OFF + 4)
+            while (tail != head) {
+                val off = CMD_DATA + tail * CMD_SLOT_BYTES
+                val op = buf.getInt(off)
+                val len = buf.getInt(off + 4).coerceIn(0, 52)
+                val bytes = ByteArray(len)
+                val dup = buf.duplicate()
+                dup.position(off + 8)
+                dup.get(bytes, 0, len)
+                val message = String(bytes, Charsets.UTF_8)
+                tail = (tail + 1) % CMD_SLOTS
+                buf.putInt(CMD_OFF + 4, tail)
+                mainHandler.post { executeHostCommand(op, message) }
+            }
+        }
+    }
+
+    private fun executeHostCommand(op: Int, message: String) {
+        val ctx = context.applicationContext
+        var result = "unknown"
+        runCatching {
+            when (op) {
+                OP_TOAST -> {
+                    Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+                    result = "toast-shown"
+                }
+                OP_CLIPBOARD -> {
+                    val cm = ctx.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("SilverAPK guest", message))
+                    result = if (cm != null) "clipboard-set" else "clipboard-unavailable"
+                }
+                OP_NOTIFY -> {
+                    val nm = ctx.getSystemService(NotificationManager::class.java)
+                    if (nm != null) {
+                        if (!channelReady) {
+                            nm.createNotificationChannel(
+                                NotificationChannel(
+                                    CHANNEL_ID,
+                                    "SilverAPK host bridge",
+                                    NotificationManager.IMPORTANCE_DEFAULT,
+                                ),
+                            )
+                            channelReady = true
+                        }
+                        val granted = ctx.checkSelfPermission(
+                            "android.permission.POST_NOTIFICATIONS",
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            val n = Notification.Builder(ctx, CHANNEL_ID)
+                                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                                .setContentTitle("crDroid GSI host bridge")
+                                .setContentText(message)
+                                .setAutoCancel(true)
+                                .build()
+                            nm.notify(notifyId++, n)
+                            result = "notification-posted"
+                        } else {
+                            result = "notification-denied"
+                        }
+                    }
+                }
+                else -> result = "unsupported-op-$op"
+            }
+        }.onFailure { result = "error:${it.javaClass.simpleName}:${it.message}" }
+        runCatching {
+            statusFile.parentFile?.mkdirs()
+            File(sfs, "host-ack.txt").appendText(
+                "${System.currentTimeMillis()} op=$op result=$result msg=$message\n",
+            )
         }
     }
 
@@ -207,5 +295,13 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         const val INPUT_DATA = 0x80010
         const val INPUT_EVENTS = 256
         const val INPUT_EVENT_SIZE = 16
+        const val CMD_OFF = 0x90000
+        const val CMD_DATA = 0x90010
+        const val CMD_SLOTS = 16
+        const val CMD_SLOT_BYTES = 64
+        const val OP_TOAST = 1
+        const val OP_CLIPBOARD = 2
+        const val OP_NOTIFY = 3
+        const val CHANNEL_ID = "silver_host_bridge"
     }
 }

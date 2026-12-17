@@ -133,12 +133,15 @@ object NativeRuntime {
                     readme.writeText("WerewolfOS native Silver shell running in SilverAPK (no VM).\n")
                 }
                 File(root, "sfs/aosp-host.txt").writeText(hostAospSnapshot(context))
-                runCatching {
-                    val probe = File(root, "sfs/fbprobe")
-                    context.assets.open("silver/fbprobe").use { input ->
-                        probe.outputStream().use { output -> input.copyTo(output) }
+                File(root, "sfs/host-ack.txt").writeText("# host command acks\n")
+                listOf("fbprobe", "aospcmd").forEach { name ->
+                    runCatching {
+                        val probe = File(root, "sfs/$name")
+                        context.assets.open("silver/$name").use { input ->
+                            probe.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        probe.setReadable(true, true)
                     }
-                    probe.setReadable(true, true)
                 }
                 val display = File(root, "dev/display")
                 display.parentFile?.mkdirs()
@@ -146,8 +149,10 @@ object NativeRuntime {
                     if (raf.length() != 0x100000L) raf.setLength(0x100000L)
                     raf.seek(0)
                     raf.write(ByteArray(32))
-                    raf.seek(0x80000L)
-                    raf.write(ByteArray(16))
+                    for (off in listOf(0x80000L, 0x90000L)) {
+                        raf.seek(off)
+                        raf.write(ByteArray(16))
+                    }
                 }
                 LogWriter.header(session, "root", root.absolutePath)
                 LogWriter.header(session, "init", init.absolutePath)

@@ -73,6 +73,15 @@ with the debug APK installed via `adb install -r`:
   `input type=0/1/2 x=... y=... pressure=...`, `done frames=50
   inputEvents=103`; Surface showed the guest palette and
   `state=running size=1144x450 frame=467 dev=mapped guest=16x9 seq=51`.
+- Guest -> crDroid/AOSP host service commands on the same shared device
+  (ring at `0x90000`, bundled Silver ELF `aospcmd`): `run /sfs/aospcmd` asks
+  the APK to show an Android `Toast`, write the `ClipboardManager`, and post a
+  `NotificationManager` notification (`POST_NOTIFICATIONS`, channel
+  `silver_host_bridge`), acking each op in `/sfs/host-ack.txt`. Verified on
+  Realme: `aospcmd: queued toast=1 clipboard=1 notify=1`, acks
+  `toast-shown`/`clipboard-set`/`notification-posted`, and `dumpsys
+  notification` shows `pkg=dev.silver.shell id=4200` with title `crDroid GSI
+  host bridge` and the guest message text.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
