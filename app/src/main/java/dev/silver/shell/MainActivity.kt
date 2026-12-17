@@ -61,6 +61,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.layout.height
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.silver.shell.ui.SilverTheme
 import kotlinx.coroutines.CoroutineScope
@@ -342,6 +344,13 @@ fun ShellScreen(
                         }
                     }
                 }
+            }
+
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                AndroidView(
+                    modifier = Modifier.fillMaxWidth().height(150.dp),
+                    factory = { ctx -> HostSurfaceView(ctx) },
+                )
             }
 
             if (restrictedNetwork) {

@@ -61,6 +61,14 @@ with the debug APK installed via `adb install -r`:
   (Android build/display/CPU/memory/battery/network/home activity) from the
   phone's AOSP host into the guest filesystem; verified on Realme with
   `cat /sfs/aosp-host.txt`.
+- Host Surface + touch bridge (`HostSurfaceView.kt`): a SurfaceView renders a
+  fallback test pattern, maps a guest text framebuffer from `/sfs/fb.txt`
+  (`W H` + `W*H` RRGGBB colors) onto the Android Surface, and appends touch
+  events from the Surface to `/sfs/input-events.txt` for the guest to read
+  with normal filesystem syscalls (status in `/sfs/host-surface.txt`).
+  Verified on Realme: Surface running at `1144x450`, `input tap`/`swipe`
+  recorded as `down/move/up` lines with local coordinates and pressure read
+  back by `cat /sfs/input-events.txt`.
 - `skernel` bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
