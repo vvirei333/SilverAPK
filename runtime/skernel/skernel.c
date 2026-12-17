@@ -94,6 +94,7 @@
 #define SYS_PLATFORM_INFO 109
 #define SYS_KLOG 110
 #define SYS_SPAWN_LINUX_ARGS 116
+#define SYS_DRIVER_BOUND 104
 
 struct silver_dir_entry {
     uint8_t name[256];
@@ -455,6 +456,27 @@ static const char *program_image_name(uint64_t program) {
     }
 }
 
+/* Resolves the program id of the ELF started directly by libskernel, so the
+   root task (silverd in the app) is visible to find_task_id/task_list just
+   like a spawned child. */
+static uint64_t program_id_for_path(const char *path) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (strcmp(base, "silverd") == 0) return 1;
+    if (strcmp(base, "scout") == 0) return 2;
+    if (strcmp(base, "howl") == 0 || strcmp(base, "silvershell") == 0) return 3;
+    if (strcmp(base, "howler") == 0 || strcmp(base, "uart_driver") == 0) return 4;
+    if (strcmp(base, "ls") == 0) return 5;
+    if (strcmp(base, "cat") == 0) return 6;
+    if (strcmp(base, "echo") == 0) return 7;
+    if (strcmp(base, "say") == 0) return 8;
+    if (strcmp(base, "sl") == 0) return 9;
+    if (strcmp(base, "net_driver") == 0) return 12;
+    if (strcmp(base, "net_server") == 0) return 13;
+    if (strcmp(base, "utils") == 0) return 19;
+    return 0;
+}
+
 /* Forks a normal child process, replaces its low-VA guest image with the
    selected static Silver ELF, and resumes that ELF through the inherited
    SIGSYS return path. The parent keeps the shell state. */
@@ -706,6 +728,10 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
     case SYS_CAP_GRANT:
         /* The app sandbox has no kernel capability table to split; silverd
            still calls the protocol step, so accept it. */
+        return 0;
+    case SYS_DRIVER_BOUND:
+        /* Host hardware devices are not bound through the Silver MMIO model;
+           silverd uses this to skip e.g. the UART howler driver. */
         return 0;
     case SYS_CONSOLE_SET:
         return 0;
@@ -1089,6 +1115,7 @@ int main(int argc, char **argv) {
     if (ipc_state) {
         memset(ipc_state, 0, sizeof(*ipc_state));
         ipc_ensure_self();
+        ipc_set_self_program(program_id_for_path(argv[1]), arg);
     }
     if (load_guest(argv[1], &entry, &sp) != 0) return 1;
     if (install_guest_trap() != 0) {

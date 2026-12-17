@@ -28,7 +28,7 @@ object NativeRuntime {
     private val PROGRAM_ASSETS = listOf(
         "ls", "cat", "echo", "say", "utils", "sl", "silverd", "scout",
     )
-    private const val RUNTIME_VERSION = "skernel-0.5"
+    private const val RUNTIME_VERSION = "skernel-0.6"
     private const val MAX_LOG_LINES = 4000
 
     val log = MutableStateFlow<List<String>>(emptyList())
@@ -97,7 +97,19 @@ object NativeRuntime {
             }
             progMarker.writeText(RUNTIME_VERSION)
         }
-        skernel to shell
+        // Program 3 (`howl`) is the same Silver shell ELF, staged as a service
+        // asset so silverd can spawn and supervise the interactive shell.
+        val howl = File(programs, "howl")
+        if (!howl.isFile || howl.length() != shell.length()) {
+            val part = File(programs, "howl.part")
+            shell.inputStream().use { input -> part.outputStream().use { output -> input.copyTo(output) } }
+            if (howl.exists()) howl.delete()
+            if (!part.renameTo(howl)) error("cannot stage Silver howl service")
+            howl.setReadable(true, true)
+        }
+        val init = File(programs, "silverd")
+        if (!init.isFile) error("silverd asset is missing from programs directory")
+        skernel to init
     }
 
     fun start(context: Context) {
@@ -111,7 +123,7 @@ object NativeRuntime {
                 sessionName.value = session.name
                 LogWriter.header(session, "runtime", RUNTIME_VERSION)
                 LogWriter.header(session, "package", context.packageName)
-                val (skernel, shell) = prepare(context).getOrThrow()
+                val (skernel, init) = prepare(context).getOrThrow()
                 val root = File(context.filesDir, "root").apply { mkdirs() }
                 File(root, "sfs").mkdirs()
                 File(root, "tmp").mkdirs()
@@ -120,11 +132,11 @@ object NativeRuntime {
                     readme.writeText("WerewolfOS native Silver shell running in SilverAPK (no VM).\n")
                 }
                 LogWriter.header(session, "root", root.absolutePath)
-                LogWriter.header(session, "shell", shell.absolutePath)
+                LogWriter.header(session, "init", init.absolutePath)
                 append("log: Download/WerewolfOS is the export target; session ${session.name}")
-                append("native: launching Silver userspace (skernel, no VM)")
-                append("native: ${shell.absolutePath}")
-                val builder = ProcessBuilder(skernel.absolutePath, shell.absolutePath)
+                append("native: launching silverd init (skernel, no VM)")
+                append("native: ${init.absolutePath}")
+                val builder = ProcessBuilder(skernel.absolutePath, init.absolutePath)
                     .directory(context.filesDir)
                     .redirectErrorStream(true)
                 builder.environment()["SKERNEL_ROOT"] = root.absolutePath

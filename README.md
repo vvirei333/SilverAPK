@@ -28,8 +28,10 @@ with the debug APK installed via `adb install -r`:
 
 - `me.weishu.kernelsu`/root is **not** required; the shell runs as the app UID
   (`u0_a367`) with Android app seccomp mode 2.
-- `NativeRuntime` stages `silvershell` from the APK asset into the app's
-  `files/silver/` directory and launches `libskernel.so <silvershell>`.
+- `NativeRuntime` stages the Silver assets into the app's `files/silver/`
+  directory and launches `libskernel.so` with `progs/silverd` as the root
+  task; `silverd` then spawns `scout` and the interactive Howl shell
+  (`progs/howl`).
 - `silvershell` boots to its fastfetch banner (`WerewolfOS 1.0.3`,
   `Silver Microkernel 1.0.3`, `Platform: Android host / SilverAPK native`) and
   the `howl ready. Type 'help' for commands.` prompt.
@@ -61,17 +63,21 @@ with the debug APK installed via `adb install -r`:
   and `task_list`/`task_alive`; verified in the APK with an ELF probe
   (`IPC OK!`: register, lookup self + parent `howl`, send and receive a
   message).
-- Service supervision (`skernel-0.5`): `silverd` and `scout` are packaged as
-  Silver assets, `SYS_SPAWN` maps program ids (1 `silverd`, 2 `scout`, ...)
-  and publishes program id/argument in the shared task table before releasing
-  the child. Verified on device with direct bridge harness and the APK:
-  `bg silverd` boots the supervisor, spawns `scout`, `SCOUT READY` handshake
-  succeeds, `svc` reports `scout running restarts 0`, `ps` shows
-  `silverd` program 1 and `scout` argument = silverd task id, and
-  `svc restart scout` kills/reaps the old scout and starts a new one.
-  Not yet bundled: `net_driver`, `net_server`, `howl`, `howler` (their
-  binaries are absent from the app assets; `svc` shows them down with retry
-  backoff). Broadcast and network services are still future work.
+- Service supervision (`skernel-0.6`): the runtime boots `silverd` as the
+  root Silver task; `silverd` spawns and supervises the interactive Howl shell
+  (program 3, the same `silvershell` ELF staged as `progs/howl`) and Scout
+  (program 2). `SYS_SPAWN` maps program ids (1 `silverd`, 2 `scout`, ...) and
+  publishes program id/argument in the shared task table before releasing the
+  child; `SYS_DRIVER_BOUND` reports no host MMIO devices bound so the UART
+  `howler` is skipped, and `SYS_CAP_GRANT` is accepted for the supervisor
+  protocol. Verified on device with direct bridge harness and the APK:
+  `svc` reports `scout running restarts 0` and `howl running restarts 0`;
+  `ps` shows `silverd` program 1, `scout` argument = silverd task id, and
+  `howl`; `svc restart howl` kills the old shell and `silverd` starts a new
+  one with a new task id while keeping the same app stdin/stdout.
+  Not yet bundled: `net_driver`, `net_server` (their binaries are absent from
+  the app assets; `svc` shows them down with retry backoff). Broadcast and
+  host network services are still future work.
 
 ## Build
 
