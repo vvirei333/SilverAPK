@@ -1534,10 +1534,13 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         return 0;
     }
     case SYS_PLATFORM_INFO: {
-        static const char name[] = "Android host / SilverAPK native";
+        static const char fallback[] = "Android host / SilverAPK native";
+        const char *env = getenv("SKERNEL_PLATFORM");
+        const char *name = (env && env[0]) ? env : fallback;
         uint64_t cap = a1;
         if (!guest_range_ok(a0, 1)) return SILVER_SYSCALL_ERROR;
-        uint64_t len = sizeof(name) - 1;
+        uint64_t len = strlen(name);
+        if (len > 200) len = 200;
         if (len > cap) len = cap;
         memcpy((void *)(uintptr_t)a0, name, (size_t)len);
         return len;
