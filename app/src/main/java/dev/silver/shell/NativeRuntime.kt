@@ -132,6 +132,7 @@ object NativeRuntime {
                 if (!readme.isFile) {
                     readme.writeText("WerewolfOS native Silver shell running in SilverAPK (no VM).\n")
                 }
+                File(root, "sfs/aosp-host.txt").writeText(hostAospSnapshot(context))
                 LogWriter.header(session, "root", root.absolutePath)
                 LogWriter.header(session, "init", init.absolutePath)
                 append("log: Download/WerewolfOS is the export target; session ${session.name}")
@@ -207,6 +208,52 @@ object NativeRuntime {
 
     fun copyLog(context: Context): Boolean =
         LogWriter.copy(context, sessionFile, log.value)
+
+    /** Host Android/AOSP stack facts exposed to the guest as /sfs/aosp-host.txt. */
+    private fun hostAospSnapshot(context: Context): String = buildString {
+        val metrics = context.resources.displayMetrics
+        appendLine("AOSP host snapshot (Android side -> SilverAPK -> Silver guest)")
+        appendLine("device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (${android.os.Build.DEVICE})")
+        appendLine("build=${android.os.Build.DISPLAY} release=${android.os.Build.VERSION.RELEASE} sdk=${android.os.Build.VERSION.SDK_INT}")
+        appendLine("abi=${android.os.Build.SUPPORTED_ABIS.joinToString(",")}")
+        appendLine("display=${metrics.widthPixels}x${metrics.heightPixels} densityDpi=${metrics.densityDpi}")
+        appendLine("cpus=${Runtime.getRuntime().availableProcessors()}")
+        runCatching {
+            val am = context.getSystemService(android.app.ActivityManager::class.java)
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            appendLine("memoryTotalKb=${mi.totalMem / 1024} memoryAvailKb=${mi.availMem / 1024} lowMemory=${mi.lowMemory}")
+        }
+        runCatching {
+            val bm = context.getSystemService(android.os.BatteryManager::class.java)
+            if (bm != null) {
+                val capacity = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                appendLine("batteryCapacity=$capacity")
+            }
+        }
+        runCatching {
+            val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val transports = buildList {
+                if (caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true) add("wifi")
+                if (caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true) add("cellular")
+                if (caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) == true) add("ethernet")
+                if (caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true) add("vpn")
+            }
+            appendLine("activeNetworkTransports=${transports.joinToString(",").ifEmpty { "none" }}")
+        }
+        runCatching {
+            val home = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_HOME)
+            val resolved = context.packageManager.resolveActivity(home, 0)
+            appendLine("homeActivity=${resolved?.activityInfo?.name ?: "unknown"}")
+        }
+        runCatching {
+            val pm = context.packageManager
+            val info = pm.getPackageInfo(context.packageName, 0)
+            appendLine("hostPackage=${context.packageName} version=${info.versionName ?: "?"}")
+        }
+    }
 
     private fun sanitize(raw: String): String {
         val noAnsi = raw.replace(ansi, "")

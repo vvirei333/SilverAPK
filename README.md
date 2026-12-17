@@ -57,6 +57,10 @@ with the debug APK installed via `adb install -r`:
 - When Android's global Restricted networking mode is enabled, the UI shows a
   warning card explaining that guest `socket()` calls will be denied and how
   to temporarily disable/restore the setting for network tests.
+- AOSP host snapshot: on each start the app writes `/sfs/aosp-host.txt`
+  (Android build/display/CPU/memory/battery/network/home activity) from the
+  phone's AOSP host into the guest filesystem; verified on Realme with
+  `cat /sfs/aosp-host.txt`.
 - `skernel` bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
