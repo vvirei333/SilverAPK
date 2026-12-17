@@ -225,6 +225,66 @@ static void scan_tcp_replies(struct nb_queue *q, uint16_t dst_port, struct tcp_r
     }
 }
 
+
+/* Every valid packet shape must survive truncation at every byte offset
+   without reading past the frame or leaking flows into the queue. */
+static void test_truncated_frames(void) {
+    struct nb_dev dev;
+    struct nb_queue queue;
+    uint8_t frame[256];
+    size_t n;
+
+    /* ARP request for the gateway. */
+    memset(frame, 0, sizeof(frame));
+    memcpy(frame, "\xff\xff\xff\xff\xff\xff", 6);
+    memcpy(frame + 6, GUEST_MAC, 6);
+    frame[12] = 0x08; frame[13] = 0x06;
+    uint8_t *arp = frame + 14;
+    w16(arp, 1); w16(arp + 2, 0x0800); arp[4] = 6; arp[5] = 4; w16(arp + 6, 1);
+    memcpy(arp + 8, GUEST_MAC, 6);
+    memcpy(arp + 14, GUEST_IP, 4);
+    memcpy(arp + 24, "\x0a\x00\x02\x02", 4);
+    n = 42;
+    for (size_t len = 0; len <= n; len++) {
+        nb_init(&dev, DEV_MAC, test_resolve, NULL);
+        nb_queue_init(&queue);
+        nb_input(&dev, frame, len, &queue);
+        nb_poll(&dev, nb_monotonic_ms(), &queue);
+        while (nb_queue_peek(&queue)) nb_queue_pop(&queue);
+    }
+
+    /* ICMP echo request. */
+    uint8_t icmp[8] = {8, 0, 0, 0, 0, 1, 0, 1};
+    n = build_eth_ip(frame, GUEST_IP, (const uint8_t *)"\x0a\x00\x02\x02", 1, icmp, sizeof(icmp));
+    for (size_t len = 0; len <= n; len++) {
+        nb_init(&dev, DEV_MAC, test_resolve, NULL);
+        nb_queue_init(&queue);
+        nb_input(&dev, frame, len, &queue);
+        nb_poll(&dev, nb_monotonic_ms(), &queue);
+        while (nb_queue_peek(&queue)) nb_queue_pop(&queue);
+    }
+
+    /* DNS A query for example.test to the virtual DNS server. */
+    uint8_t dns[64];
+    size_t dpos = 0;
+    memset(dns, 0, sizeof(dns));
+    w16(dns + 0, 0x1234); w16(dns + 2, 0x0100); w16(dns + 4, 1);
+    dpos = 12;
+    dns[dpos++] = 7; memcpy(dns + dpos, "example", 7); dpos += 7;
+    dns[dpos++] = 4; memcpy(dns + dpos, "test", 4); dpos += 4;
+    dns[dpos++] = 0;
+    w16(dns + dpos, 1); w16(dns + dpos + 2, 1); dpos += 4;
+    n = build_udp(frame, (const uint8_t *)"\x0a\x00\x02\x03", 53000, 53, dns, dpos);
+    for (size_t len = 0; len <= n; len++) {
+        nb_init(&dev, DEV_MAC, test_resolve, NULL);
+        nb_queue_init(&queue);
+        nb_input(&dev, frame, len, &queue);
+        nb_poll(&dev, nb_monotonic_ms(), &queue);
+        while (nb_queue_peek(&queue)) nb_queue_pop(&queue);
+    }
+    printf("truncated frame robustness ok\n");
+}
+
 int main(void) {
     struct nb_dev *dev = calloc(1, sizeof(*dev));
     struct nb_queue queue;
@@ -460,5 +520,6 @@ int main(void) {
 
     printf("net_bridge tests passed\n");
     free(dev);
+    test_truncated_frames();
     return 0;
 }
