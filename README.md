@@ -93,6 +93,11 @@ with the debug APK installed via `adb install -r`:
   `AudioTrack` and acks `op=audio-pcm result=played ... total=22050`.
   Verified on Realme: `dumpsys audio` lists
   `AudioPlaybackConfiguration ... type:android.media.AudioTrack u/pid:10367/... package:dev.silver.shell`.
+- Shared key input ring (`0xB0000`, 64 slots of keyCode/action):
+  `MainActivity.dispatchKeyEvent` forwards DPAD/volume keys into the mapped
+  device; bundled Silver ELF `keyprobe` (`run /sfs/keyprobe`) reads them via
+  syscall-130 mapping. Verified on Realme: `keyprobe: key code=20 action=1`,
+  `code=23 action=0/1` (DPAD_CENTER), `code=24 action=0/1` (VOLUME_UP).
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

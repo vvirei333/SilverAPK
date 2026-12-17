@@ -109,6 +109,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val guestKeys = setOf(
+        android.view.KeyEvent.KEYCODE_DPAD_UP,
+        android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+        android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+        android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+        android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+        android.view.KeyEvent.KEYCODE_VOLUME_UP,
+        android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
+    )
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode in guestKeys && HostSharedDevice.enqueueKey(this, event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

@@ -134,7 +134,7 @@ object NativeRuntime {
                 }
                 File(root, "sfs/aosp-host.txt").writeText(hostAospSnapshot(context))
                 File(root, "sfs/host-ack.txt").writeText("# host command acks\n")
-                listOf("fbprobe", "aospcmd").forEach { name ->
+                listOf("fbprobe", "aospcmd", "keyprobe").forEach { name ->
                     runCatching {
                         val probe = File(root, "sfs/$name")
                         context.assets.open("silver/$name").use { input ->
@@ -149,7 +149,7 @@ object NativeRuntime {
                     if (raf.length() != 0x100000L) raf.setLength(0x100000L)
                     raf.seek(0)
                     raf.write(ByteArray(32))
-                    for (off in listOf(0x80000L, 0x90000L, 0xA0000L)) {
+                    for (off in listOf(0x80000L, 0x90000L, 0xA0000L, 0xB0000L)) {
                         raf.seek(off)
                         raf.write(ByteArray(16))
                     }
