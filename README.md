@@ -109,6 +109,17 @@ with the debug APK installed via `adb install -r`:
   `SystemServer` (46 methods), `WindowManagerService` (471),
   `ActivityManagerService` (717), `PowerManagerService` (309),
   `PhoneWindowManager` (348), `PackageManagerService` (329).
+- Framework runtime probe in APK guest (`FrameworkBoot.dex`, same `linuxrun`
+  path): real Android `HandlerThread`/`Looper`/`Handler` delivered a message;
+  `ServiceManager.listServices()` returned 314 services and live binder
+  descriptors for `activity` (`IActivityManager`), `activity_task`
+  (`IActivityTaskManager`), `package` (`IPackageManager`), `display`
+  (`IDisplayManager`), `audio` (`IAudioService`), `vibrator_manager`,
+  `input`, `power`, `mount`, `batterystats`, `notification`, `clipboard`;
+  `Looper.prepareMainLooper()`, `ActivityThread.systemMain()` and
+  `getSystemContext()` succeeded, and
+  `com.android.server.SystemServiceManager` instantiated with methods
+  `startBootPhase/2`, `startService/1`, `startServiceFromJar/2`.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

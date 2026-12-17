@@ -144,13 +144,16 @@ object NativeRuntime {
                     }
                 }
                 val helloDex = File(context.filesDir, "hello_aosp.dex")
-                runCatching {
-                    if (helloDex.exists()) helloDex.setWritable(true, true)
-                    context.assets.open("silver/hello_aosp.dex").use { input ->
-                        helloDex.outputStream().use { output -> input.copyTo(output) }
+                val bootDex = File(context.filesDir, "framework_boot.dex")
+                listOf("hello_aosp.dex" to helloDex, "framework_boot.dex" to bootDex).forEach { (name, target) ->
+                    runCatching {
+                        if (target.exists()) target.setWritable(true, true)
+                        context.assets.open("silver/$name").use { input ->
+                            target.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        target.setReadable(true, true)
+                        target.setWritable(false, false)
                     }
-                    helloDex.setReadable(true, true)
-                    helloDex.setWritable(false, false)
                 }
                 File(context.filesDir, "dalvik-cache").mkdirs()
                 val display = File(root, "dev/display")
@@ -177,7 +180,7 @@ object NativeRuntime {
                 val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
                 val metrics = context.resources.displayMetrics
                 builder.environment()["SKERNEL_LINUX_DATA"] = context.filesDir.absolutePath
-                builder.environment()["CLASSPATH"] = helloDex.absolutePath
+                builder.environment()["CLASSPATH"] = helloDex.absolutePath + ":" + bootDex.absolutePath
                 builder.environment()["SKERNEL_PLATFORM"] =
                     "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
                     "(${android.os.Build.DEVICE}) / Android ${android.os.Build.VERSION.RELEASE} " +
