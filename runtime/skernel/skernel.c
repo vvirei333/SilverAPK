@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -35,6 +36,9 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <asm/siginfo.h>
+#include <poll.h>
+
+#include "net_bridge.h"
 
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
@@ -94,6 +98,12 @@
 #define SYS_SPAWN_LINUX_PATH 98
 #define SYS_CAP_FIND 99
 #define SYS_SPAWN_ARGS_CONSOLE 105
+#define SYS_MAP_PHYS 62
+#define SYS_MAP_PHYS_NC 96
+#define SYS_RANDOM 90
+#define SYS_DMA_GRANT_SELF 101
+#define SYS_MMIO_GRANT 102
+#define SYS_MMIO_CLAIM 103
 #define SYS_PLATFORM_INFO 109
 #define SYS_KLOG 110
 #define SYS_UART_INFO 111
@@ -151,6 +161,532 @@ static pid_t child_pids[64];
 static struct ipc_state *ipc_state;
 
 static int load_guest(const char *path, uint64_t *entry_out, uint64_t *sp_out);
+
+/* -------------------------------------------------------------------------
+ * Emulated modern virtio-net PCI device + host network bridge.
+ *
+ * The app sandbox has no PCIe ECAM, DMA or TAP device.  libskernel provides
+ * the Silver kernel's PCI/DMA/MMIO syscall surface from a shared low-VA
+ * window and emulates one modern virtio-net function:
+ *   - PCI config space and virtio capabilities (common/notify/device cfg)
+ *   - BAR4 trap-and-emulate through PROT_NONE + SIGSEGV instruction decode
+ *   - RX/TX virtqueue rings in process-shared DMA memory
+ *   - a separate host-side bridge process translating Ethernet frames to
+ *     ordinary unprivileged Android sockets (see net_bridge.h).
+ * Guests (net_driver/net_server) stay unmodified native Silver ELFs.
+ * ------------------------------------------------------------------------- */
+#define SK_DMA_VA 0x50000000ULL
+#define SK_DMA_SIZE (8ULL * 1024 * 1024)
+#define SK_DMA_PHYS_BASE 0x30000000ULL
+#define SK_BAR_VA 0x51000000ULL
+#define SK_BAR_SIZE 0x10000ULL
+#define SK_BAR_PHYS_BASE 0x10200000ULL
+#define SK_BAR_PHYS (SK_BAR_PHYS_BASE + 4ULL * 0x10000ULL)
+#define SK_CTRL_VA 0x52000000ULL
+#define SK_CTRL_SIZE 0x20000ULL
+#define SK_CTRL_MAGIC 0x534b4e45u
+#define SK_VQ_SIZE 16
+
+static const uint8_t SK_DEV_MAC[6] = {0x02, 0x53, 0x4c, 0x56, 0x45, 0x00};
+
+struct sk_vq_cfg {
+    uint64_t desc;
+    uint64_t driver;
+    uint64_t device;
+    uint32_t enable;
+    uint32_t pad;
+};
+
+struct sk_net_ctrl {
+    uint32_t magic;
+    uint32_t status;
+    uint32_t dev_feat_sel;
+    uint32_t drv_feat_sel;
+    uint32_t driver_feature;
+    uint32_t queue_select;
+    struct sk_vq_cfg q[2];
+    uint32_t dma_next;
+    uint32_t pci_cmd;
+    uint32_t pci_bar4;
+    uint8_t pci_cfg[256];
+};
+
+static int sk_net_enabled;
+
+static struct sk_net_ctrl *sk_ctrl(void) {
+    return (struct sk_net_ctrl *)(uintptr_t)SK_CTRL_VA;
+}
+
+static uint8_t sk_le_byte(uint64_t v, unsigned index) {
+    return (uint8_t)(v >> (8u * index));
+}
+
+static uint8_t sk_bar_read_byte(struct sk_net_ctrl *c, uint32_t off) {
+    if (off < 0x1000) {
+        if (off < 4) return sk_le_byte(c->dev_feat_sel, off);
+        if (off < 8) {
+            uint32_t features =
+                c->dev_feat_sel == 0 ? 0x20u : (c->dev_feat_sel == 1 ? 0x1u : 0u);
+            return sk_le_byte(features, off - 4);
+        }
+        if (off < 0x0C) return sk_le_byte(c->drv_feat_sel, off - 8);
+        if (off < 0x10) return sk_le_byte(c->driver_feature, off - 0x0C);
+        if (off == 0x12) return 2; /* num_queues */
+        if (off == 0x14) return (uint8_t)(c->status & 0xFF);
+        if (off == 0x15) return 0; /* config_generation */
+        if (off == 0x16) return sk_le_byte(c->queue_select, 0);
+        if (off == 0x17) return sk_le_byte(c->queue_select, 1);
+        if (off == 0x18) return SK_VQ_SIZE;
+        if (off == 0x19) return 0;
+        if (off >= 0x1C && off < 0x1E)
+            return sk_le_byte(c->q[c->queue_select & 1].enable, off - 0x1C);
+        if (off >= 0x20 && off < 0x28)
+            return sk_le_byte(c->q[c->queue_select & 1].desc, off - 0x20);
+        if (off >= 0x28 && off < 0x30)
+            return sk_le_byte(c->q[c->queue_select & 1].driver, off - 0x28);
+        if (off >= 0x30 && off < 0x38)
+            return sk_le_byte(c->q[c->queue_select & 1].device, off - 0x30);
+        return 0;
+    }
+    if (off >= 0x3000 && off < 0x3010) {
+        uint32_t rel = off - 0x3000;
+        if (rel < 6) return SK_DEV_MAC[rel];
+        if (rel < 8) return rel == 6 ? 1 : 0; /* VIRTIO_NET_S_LINK_UP */
+        if (rel < 10) return rel == 8 ? 1 : 0; /* max_virtqueue_pairs */
+        if (rel < 12) return sk_le_byte(1500, rel - 10); /* mtu */
+        return 0;
+    }
+    return 0;
+}
+
+static uint64_t sk_bar_read(struct sk_net_ctrl *c, uint32_t off, unsigned size) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < size; i++) value |= (uint64_t)sk_bar_read_byte(c, off + i) << (8u * i);
+    return value;
+}
+
+static void sk_bar_write(struct sk_net_ctrl *c, uint32_t off, uint64_t value, unsigned size) {
+    if (off == 0x00 && size == 4) {
+        __atomic_store_n(&c->dev_feat_sel, (uint32_t)value, __ATOMIC_RELEASE);
+    } else if (off == 0x08 && size == 4) {
+        __atomic_store_n(&c->drv_feat_sel, (uint32_t)value, __ATOMIC_RELEASE);
+    } else if (off == 0x0C && size == 4) {
+        __atomic_store_n(&c->driver_feature, (uint32_t)value, __ATOMIC_RELEASE);
+    } else if (off == 0x14 && size == 1) {
+        uint32_t status = (uint32_t)(value & 0xFF);
+        __atomic_store_n(&c->status, status, __ATOMIC_RELEASE);
+        if (status == 0) {
+            __atomic_store_n(&c->q[0].enable, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->q[1].enable, 0, __ATOMIC_RELEASE);
+        }
+    } else if (off == 0x16 && size == 2) {
+        __atomic_store_n(&c->queue_select, (uint32_t)(value & 1), __ATOMIC_RELEASE);
+    } else if (off == 0x1C && size == 2) {
+        uint32_t sel = __atomic_load_n(&c->queue_select, __ATOMIC_RELAXED) & 1;
+        __atomic_store_n(&c->q[sel].enable, (uint32_t)(value & 1), __ATOMIC_RELEASE);
+    } else if (off == 0x20 && size == 8) {
+        uint32_t sel = __atomic_load_n(&c->queue_select, __ATOMIC_RELAXED) & 1;
+        __atomic_store_n(&c->q[sel].desc, value, __ATOMIC_RELEASE);
+    } else if (off == 0x28 && size == 8) {
+        uint32_t sel = __atomic_load_n(&c->queue_select, __ATOMIC_RELAXED) & 1;
+        __atomic_store_n(&c->q[sel].driver, value, __ATOMIC_RELEASE);
+    } else if (off == 0x30 && size == 8) {
+        uint32_t sel = __atomic_load_n(&c->queue_select, __ATOMIC_RELAXED) & 1;
+        __atomic_store_n(&c->q[sel].device, value, __ATOMIC_RELEASE);
+    }
+}
+
+static int sk_shared_setup(void) {
+    void *dma = mmap((void *)(uintptr_t)SK_DMA_VA, SK_DMA_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (dma == MAP_FAILED) return -1;
+    void *bar = mmap((void *)(uintptr_t)SK_BAR_VA, SK_BAR_SIZE, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (bar == MAP_FAILED) return -1;
+    void *ctrl_mem = mmap((void *)(uintptr_t)SK_CTRL_VA, SK_CTRL_SIZE, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (ctrl_mem == MAP_FAILED) return -1;
+    memset(ctrl_mem, 0, SK_CTRL_SIZE);
+    struct sk_net_ctrl *c = sk_ctrl();
+    c->magic = SK_CTRL_MAGIC;
+    uint8_t *p = c->pci_cfg;
+    p[0] = 0xF4; p[1] = 0x1A; p[2] = 0x41; p[3] = 0x10; /* 1af4:1041 */
+    p[0x04] = 0; p[0x05] = 0; p[0x06] = 0x10; p[0x07] = 0; /* status: cap list */
+    p[0x08] = 0x01; p[0x09] = 0x00; p[0x0A] = 0x00; p[0x0B] = 0x02; /* Ethernet */
+    p[0x34] = 0x40; /* capability list pointer */
+    /* Common cfg capability at 0x40 (len 16): BAR4 offset 0x0000. */
+    p[0x40] = 0x09; p[0x41] = 0x50; p[0x42] = 16; p[0x43] = 1; p[0x44] = 4;
+    p[0x48] = 0x00; p[0x49] = 0x00; p[0x4A] = 0x00; p[0x4B] = 0x00;
+    p[0x4C] = 0x00; p[0x4D] = 0x10; p[0x4E] = 0x00; p[0x4F] = 0x00;
+    /* Notify cfg capability at 0x50 (len 20): BAR4 offset 0x2000, mult 4. */
+    p[0x50] = 0x09; p[0x51] = 0x64; p[0x52] = 20; p[0x53] = 2; p[0x54] = 4;
+    p[0x58] = 0x00; p[0x59] = 0x20; p[0x5A] = 0x00; p[0x5B] = 0x00;
+    p[0x5C] = 0x00; p[0x5D] = 0x10; p[0x5E] = 0x00; p[0x5F] = 0x00;
+    p[0x60] = 0x04; p[0x61] = 0x00; p[0x62] = 0x00; p[0x63] = 0x00;
+    /* Device cfg capability at 0x64 (len 16): BAR4 offset 0x3000. */
+    p[0x64] = 0x09; p[0x65] = 0x00; p[0x66] = 16; p[0x67] = 4; p[0x68] = 4;
+    p[0x6C] = 0x00; p[0x6D] = 0x30; p[0x6E] = 0x00; p[0x6F] = 0x00;
+    p[0x70] = 0x00; p[0x71] = 0x10; p[0x72] = 0x00; p[0x73] = 0x00;
+    return 0;
+}
+
+static uint32_t sk_pci_read32(struct sk_net_ctrl *c, uint64_t addr) {
+    uint32_t bus = (uint32_t)((addr >> 20) & 0xFF);
+    uint32_t dev = (uint32_t)((addr >> 15) & 0x1F);
+    uint32_t fn = (uint32_t)((addr >> 12) & 0x7);
+    uint32_t off = (uint32_t)(addr & 0xFFC);
+    if (bus != 0 || dev != 1 || fn != 0) return 0xFFFFFFFFu;
+    if (off + 4 > sizeof(c->pci_cfg)) return 0;
+    return (uint32_t)c->pci_cfg[off] | ((uint32_t)c->pci_cfg[off + 1] << 8) |
+           ((uint32_t)c->pci_cfg[off + 2] << 16) | ((uint32_t)c->pci_cfg[off + 3] << 24);
+}
+
+static void sk_pci_write32(struct sk_net_ctrl *c, uint64_t addr, uint32_t value) {
+    uint32_t off = (uint32_t)(addr & 0xFFC);
+    if (off + 4 > sizeof(c->pci_cfg)) return;
+    if (off == 0x04) {
+        /* Command register only; status/PCI capability bit is read-only. */
+        c->pci_cfg[off] = (uint8_t)(value & 0xFF);
+        c->pci_cfg[off + 1] = (uint8_t)((value >> 8) & 0xFF);
+        c->pci_cmd = value & 0xFFFF;
+        return;
+    }
+    if (off == 0x20) c->pci_bar4 = value;
+    for (int i = 0; i < 4; i++) c->pci_cfg[off + (uint32_t)i] = (uint8_t)(value >> (8 * i));
+}
+
+static uint8_t *sk_dma_ptr(uint64_t token) {
+    if (token < SK_DMA_PHYS_BASE || token >= SK_DMA_PHYS_BASE + SK_DMA_SIZE) return NULL;
+    return (uint8_t *)(uintptr_t)(SK_DMA_VA + (token - SK_DMA_PHYS_BASE));
+}
+
+static void raw_write_all(int fd, const void *buf, size_t len);
+static uint64_t now_ns(void);
+
+struct sk_vq_desc_emu {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+};
+
+struct sk_vq_avail_emu {
+    uint16_t flags;
+    uint16_t idx;
+    uint16_t ring[SK_VQ_SIZE];
+};
+
+struct sk_vq_used_elem_emu {
+    uint32_t id;
+    uint32_t len;
+};
+
+struct sk_vq_used_emu {
+    uint16_t flags;
+    uint16_t idx;
+    struct sk_vq_used_elem_emu ring[SK_VQ_SIZE];
+};
+
+static int sk_dns_skip_name(const uint8_t *buf, size_t len, size_t *pos) {
+    size_t p = *pos;
+    int guard = 0;
+    while (p < len && guard++ < 128) {
+        uint8_t c = buf[p];
+        if (c == 0) {
+            *pos = p + 1;
+            return 0;
+        }
+        if ((c & 0xC0) == 0xC0) {
+            if (p + 1 >= len) return -1;
+            *pos = p + 2;
+            return 0;
+        }
+        p += (size_t)c + 1;
+    }
+    return -1;
+}
+
+/* Raw UDP A-record fallback for hosts where bionic's netd resolver returns
+ * EAI_NODATA in the forked bridge process. */
+static int sk_dns_query_udp(const char *name, uint8_t out[4]) {
+    uint8_t query[512];
+    memset(query, 0, sizeof(query));
+    uint16_t id = (uint16_t)((now_ns() ^ (uint64_t)getpid()) & 0xFFFF);
+    query[0] = (uint8_t)(id >> 8);
+    query[1] = (uint8_t)id;
+    query[2] = 0x01; /* recursion desired */
+    query[5] = 1;    /* QDCOUNT = 1 */
+    size_t p = 12;
+    const char *s = name;
+    while (*s) {
+        const char *dot = strchr(s, '.');
+        size_t label = dot ? (size_t)(dot - s) : strlen(s);
+        if (label == 0 || label > 63 || p + label + 5 > sizeof(query)) return -1;
+        query[p++] = (uint8_t)label;
+        memcpy(query + p, s, label);
+        p += label;
+        if (!dot) break;
+        s = dot + 1;
+    }
+    query[p++] = 0;
+    query[p++] = 0; query[p++] = 1; /* A */
+    query[p++] = 0; query[p++] = 1; /* IN */
+    size_t qlen = p;
+
+    uint8_t servers[4][4];
+    int server_count = 0;
+    FILE *routes = fopen("/proc/net/route", "r");
+    if (routes) {
+        char line[256];
+        (void)fgets(line, sizeof(line), routes);
+        while (fgets(line, sizeof(line), routes)) {
+            char iface[32];
+            unsigned dest = 0, gw = 0, flags = 0;
+            if (sscanf(line, "%31s %x %x %x", iface, &dest, &gw, &flags) == 4 &&
+                dest == 0 && gw != 0) {
+                servers[server_count][0] = (uint8_t)(gw & 0xFF);
+                servers[server_count][1] = (uint8_t)((gw >> 8) & 0xFF);
+                servers[server_count][2] = (uint8_t)((gw >> 16) & 0xFF);
+                servers[server_count][3] = (uint8_t)((gw >> 24) & 0xFF);
+                server_count++;
+                break;
+            }
+        }
+        fclose(routes);
+    }
+    static const uint8_t public_dns[3][4] = {
+        {1, 1, 1, 1}, {8, 8, 8, 8}, {9, 9, 9, 9},
+    };
+    for (int i = 0; i < 3 && server_count < 4; i++) {
+        int duplicate = 0;
+        for (int j = 0; j < server_count; j++)
+            if (memcmp(servers[j], public_dns[i], 4) == 0) duplicate = 1;
+        if (!duplicate) memcpy(servers[server_count++], public_dns[i], 4);
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        /* Android restricted networking mode / background firewall reports
+           this as EPERM or ECONNREFUSED at socket() time. */
+        fprintf(stderr, "[net-bridge] host socket blocked: %s\r\n", strerror(errno));
+        return -1;
+    }
+    for (int si = 0; si < server_count; si++) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(53);
+        memcpy(&sa.sin_addr, servers[si], 4);
+        if (sendto(fd, query, qlen, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) continue;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int ready = poll(&pfd, 1, 1500);
+        if (ready <= 0) continue;
+        uint8_t answer[1500];
+        ssize_t n = recv(fd, answer, sizeof(answer), 0);
+        if (n < 12 || memcmp(answer, query, 2) != 0) continue;
+        if ((answer[2] & 0x80) == 0 || (answer[3] & 0x0F) != 0) continue;
+        uint16_t qd = (uint16_t)((answer[4] << 8) | answer[5]);
+        uint16_t an = (uint16_t)((answer[6] << 8) | answer[7]);
+        size_t pos = 12;
+        int bad = 0;
+        for (int i = 0; i < qd; i++) {
+            if (sk_dns_skip_name(answer, (size_t)n, &pos) != 0 || pos + 4 > (size_t)n) {
+                bad = 1;
+                break;
+            }
+            pos += 4;
+        }
+        if (bad) continue;
+        for (int i = 0; i < an; i++) {
+            if (sk_dns_skip_name(answer, (size_t)n, &pos) != 0 || pos + 10 > (size_t)n) break;
+            uint16_t rtype = (uint16_t)((answer[pos] << 8) | answer[pos + 1]);
+            uint16_t rdlen = (uint16_t)((answer[pos + 8] << 8) | answer[pos + 9]);
+            pos += 10;
+            if (pos + rdlen > (size_t)n) break;
+            if (rtype == 1 && rdlen == 4) {
+                memcpy(out, answer + pos, 4);
+                close(fd);
+                return 0;
+            }
+            pos += rdlen;
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+static int sk_host_resolve(void *ctx, const char *name, uint8_t ip[4]) {
+    (void)ctx;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *result = NULL;
+    int rc = getaddrinfo(name, NULL, &hints, &result);
+    if (rc == 0 && result) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)result->ai_addr;
+        memcpy(ip, &sa->sin_addr, 4);
+        freeaddrinfo(result);
+        if (ip[0] != 0) return 0;
+    }
+    if (result) freeaddrinfo(result);
+    if (sk_dns_query_udp(name, ip) == 0) {
+        fprintf(stderr, "[net-bridge] resolved %s -> %u.%u.%u.%u\r\n", name, ip[0], ip[1],
+                ip[2], ip[3]);
+        return 0;
+    }
+    fprintf(stderr, "[net-bridge] resolve %s failed: %s (%d)\r\n", name,
+            rc ? gai_strerror(rc) : "empty", rc);
+    return -1;
+}
+
+static void sk_emulator_main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    struct nb_dev *dev = calloc(1, sizeof(*dev));
+    struct nb_queue *frames = calloc(1, sizeof(*frames));
+    if (!dev || !frames) _exit(127);
+    nb_init(dev, SK_DEV_MAC, sk_host_resolve, NULL);
+    nb_queue_init(frames);
+    uint8_t ready_announced = 0;
+    uint16_t tx_last = 0, tx_used = 0, rx_last = 0, rx_used = 0;
+    for (;;) {
+        struct sk_net_ctrl *c = sk_ctrl();
+        uint32_t status = __atomic_load_n(&c->status, __ATOMIC_ACQUIRE);
+        if (c->magic != SK_CTRL_MAGIC || (status & 4) == 0) {
+            ready_announced = 0;
+            tx_last = tx_used = rx_last = rx_used = 0;
+            struct timespec ts = {0, 5 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        if (!ready_announced) {
+            static const char msg[] = "[net-bridge] virtio-net ready\r\n";
+            raw_write_all(2, msg, sizeof(msg) - 1);
+            ready_announced = 1;
+        }
+        uint64_t rx_desc_tok = __atomic_load_n(&c->q[0].desc, __ATOMIC_ACQUIRE);
+        uint64_t rx_avail_tok = __atomic_load_n(&c->q[0].driver, __ATOMIC_ACQUIRE);
+        uint64_t rx_used_tok = __atomic_load_n(&c->q[0].device, __ATOMIC_ACQUIRE);
+        uint64_t tx_desc_tok = __atomic_load_n(&c->q[1].desc, __ATOMIC_ACQUIRE);
+        uint64_t tx_avail_tok = __atomic_load_n(&c->q[1].driver, __ATOMIC_ACQUIRE);
+        uint64_t tx_used_tok = __atomic_load_n(&c->q[1].device, __ATOMIC_ACQUIRE);
+        uint64_t rx_enable = __atomic_load_n(&c->q[0].enable, __ATOMIC_ACQUIRE);
+        uint64_t tx_enable = __atomic_load_n(&c->q[1].enable, __ATOMIC_ACQUIRE);
+        volatile struct sk_vq_desc_emu *rx_desc =
+            (volatile struct sk_vq_desc_emu *)sk_dma_ptr(rx_desc_tok);
+        volatile struct sk_vq_avail_emu *rx_avail =
+            (volatile struct sk_vq_avail_emu *)sk_dma_ptr(rx_avail_tok);
+        volatile struct sk_vq_used_emu *rx_used_ring =
+            (volatile struct sk_vq_used_emu *)sk_dma_ptr(rx_used_tok);
+        volatile struct sk_vq_desc_emu *tx_desc =
+            (volatile struct sk_vq_desc_emu *)sk_dma_ptr(tx_desc_tok);
+        volatile struct sk_vq_avail_emu *tx_avail =
+            (volatile struct sk_vq_avail_emu *)sk_dma_ptr(tx_avail_tok);
+        volatile struct sk_vq_used_emu *tx_used_ring =
+            (volatile struct sk_vq_used_emu *)sk_dma_ptr(tx_used_tok);
+        if (!rx_desc || !rx_avail || !rx_used_ring || !tx_desc || !tx_avail || !tx_used_ring ||
+            !rx_enable || !tx_enable) {
+            struct timespec ts = {0, 2 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        /* Consume guest TX descriptors and hand frames to the bridge. */
+        uint16_t tx_avail_idx = __atomic_load_n((volatile uint16_t *)&tx_avail->idx, __ATOMIC_ACQUIRE);
+        int guard = 0;
+        while (tx_last != tx_avail_idx && guard++ < SK_VQ_SIZE) {
+            uint16_t slot = tx_avail->ring[tx_last % SK_VQ_SIZE];
+            struct sk_vq_desc_emu d;
+            d.addr = 0;
+            d.len = 0;
+            if (slot < SK_VQ_SIZE) {
+                d.addr = tx_desc[slot].addr;
+                d.len = tx_desc[slot].len;
+                if (d.len >= 12 && d.len <= 4096) {
+                    uint8_t *buf = sk_dma_ptr(d.addr);
+                    if (buf) nb_input(dev, buf + 12, d.len - 12, frames);
+                }
+                volatile struct sk_vq_used_elem_emu *ue =
+                    &tx_used_ring->ring[tx_used % SK_VQ_SIZE];
+                ue->id = slot;
+                ue->len = d.len;
+            }
+            tx_used++;
+            tx_last++;
+            __atomic_store_n((volatile uint16_t *)&tx_used_ring->idx, tx_used, __ATOMIC_RELEASE);
+        }
+        nb_poll(dev, nb_monotonic_ms(), frames);
+        /* Deliver queued host frames into guest RX descriptors. */
+        while (frames->count > 0) {
+            uint16_t rx_avail_idx =
+                __atomic_load_n((volatile uint16_t *)&rx_avail->idx, __ATOMIC_ACQUIRE);
+            if (rx_last == rx_avail_idx) break;
+            struct nb_frame *f = nb_queue_peek(frames);
+            if (!f) break;
+            uint16_t slot = rx_avail->ring[rx_last % SK_VQ_SIZE];
+            if (slot >= SK_VQ_SIZE) {
+                rx_last++;
+                continue;
+            }
+            struct sk_vq_desc_emu d;
+            d.addr = rx_desc[slot].addr;
+            d.len = rx_desc[slot].len;
+            uint8_t *buf = sk_dma_ptr(d.addr);
+            if (!buf || d.len < 12 + f->len) {
+                rx_last++;
+                nb_queue_pop(frames);
+                continue;
+            }
+            for (int i = 0; i < 12; i++) buf[i] = 0;
+            memcpy(buf + 12, f->data, f->len);
+            volatile struct sk_vq_used_elem_emu *ue =
+                &rx_used_ring->ring[rx_used % SK_VQ_SIZE];
+            ue->id = slot;
+            ue->len = (uint32_t)(12 + f->len);
+            rx_used++;
+            rx_last++;
+            __atomic_store_n((volatile uint16_t *)&rx_used_ring->idx, rx_used, __ATOMIC_RELEASE);
+            nb_queue_pop(frames);
+        }
+        struct timespec ts = {0, 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
+
+static void sigsegv_handler(int sig, siginfo_t *info, void *ctx) {
+    (void)sig;
+    uint64_t fault = (uint64_t)(uintptr_t)info->si_addr;
+    if (sk_net_enabled && fault >= SK_BAR_VA && fault < SK_BAR_VA + SK_BAR_SIZE) {
+        ucontext_t *uc = (ucontext_t *)ctx;
+        struct sigcontext *sc = &uc->uc_mcontext;
+        uint32_t insn = *(const uint32_t *)(uintptr_t)sc->pc;
+        unsigned size_code = (insn >> 30) & 3u;
+        unsigned opc = (insn >> 22) & 3u;
+        unsigned rt = insn & 0x1Fu;
+        if ((insn & 0x3F000000u) == 0x39000000u) {
+            unsigned size = 1u << size_code;
+            uint32_t off = (uint32_t)(fault - SK_BAR_VA);
+            if (opc == 0) { /* STRB/STRH/STR/STR X */
+                uint64_t value = rt == 31 ? 0 : sc->regs[rt];
+                sk_bar_write(sk_ctrl(), off, value, size);
+                sc->pc += 4;
+                return;
+            }
+            if (opc == 1) { /* LDRB/LDRH/LDR/LDR X */
+                uint64_t value = sk_bar_read(sk_ctrl(), off, size);
+                if (rt < 31) sc->regs[rt] = value;
+                sc->pc += 4;
+                return;
+            }
+        }
+        static const char msg[] = "[skernel] unhandled BAR fault\r\n";
+        raw_write_all(2, msg, sizeof(msg) - 1);
+        _exit(139);
+    }
+    static const char msg[] = "[skernel] fatal SIGSEGV outside emulated BAR\r\n";
+    raw_write_all(2, msg, sizeof(msg) - 1);
+    _exit(139);
+}
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -759,18 +1295,76 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         /* Howler (program 4) is bound so silverd starts the real UART driver
            asset; that driver queries SYS_UART_INFO, finds no PL011 on the
            app host and exits STATUS_NOT_APPLICABLE, which parks it cleanly.
-           No other hardware driver is bound in the app sandbox. */
-        return a0 == 4 ? 1 : 0;
+           The virtio-net driver (program 12) is bound because libskernel
+           emulates the modern virtio-net function below. */
+        if (a0 == 4) return 1;
+        if (a0 == 12) return sk_net_enabled ? 1 : 0;
+        return 0;
     case SYS_UART_INFO:
         /* No PL011/GENI/NS16550 console range is exposed to the guest; the
            runtime console is the app process's own stdin/stdout pipe. */
         return SILVER_SYSCALL_ERROR;
-    case SYS_PCI_READ:
-    case SYS_PCI_WRITE:
-        /* No PCIe ECAM window is mapped in the app sandbox, so the native
-           virtio-net driver's probe sees an empty bus and exits
-           STATUS_NOT_APPLICABLE instead of retrying forever. */
+    case SYS_ALLOC_DMA: {
+        if (!sk_net_enabled || a0 == 0 || a0 > 1024 * 1024) {
+            sc->regs[1] = 0;
+            return SILVER_SYSCALL_ERROR;
+        }
+        uint64_t rounded = (a0 + 4095ULL) & ~4095ULL;
+        if (rounded > SK_DMA_SIZE) {
+            sc->regs[1] = 0;
+            return SILVER_SYSCALL_ERROR;
+        }
+        struct sk_net_ctrl *c = sk_ctrl();
+        uint32_t off = __atomic_fetch_add(&c->dma_next, (uint32_t)rounded, __ATOMIC_RELAXED);
+        if ((uint64_t)off + rounded > SK_DMA_SIZE) {
+            sc->regs[1] = 0;
+            return SILVER_SYSCALL_ERROR;
+        }
+        uint64_t vaddr = SK_DMA_VA + off;
+        memset((void *)(uintptr_t)vaddr, 0, (size_t)rounded);
+        sc->regs[1] = SK_DMA_PHYS_BASE + off;
+        return vaddr;
+    }
+    case SYS_MAP_PHYS:
+    case SYS_MAP_PHYS_NC: {
+        if (!sk_net_enabled) return SILVER_SYSCALL_ERROR;
+        if (a0 >= SK_DMA_PHYS_BASE && a0 < SK_DMA_PHYS_BASE + SK_DMA_SIZE) {
+            uint64_t off = a0 - SK_DMA_PHYS_BASE;
+            if (off + a1 > SK_DMA_SIZE) return SILVER_SYSCALL_ERROR;
+            return SK_DMA_VA + off;
+        }
+        if (a0 == SK_BAR_PHYS && a1 <= SK_BAR_SIZE) return SK_BAR_VA;
         return SILVER_SYSCALL_ERROR;
+    }
+    case SYS_MMIO_CLAIM:
+        if (!sk_net_enabled || a0 != SK_BAR_PHYS || a1 > SK_BAR_SIZE) return SILVER_SYSCALL_ERROR;
+        return 0;
+    case SYS_MMIO_GRANT:
+    case SYS_DMA_GRANT_SELF:
+        return 0;
+    case SYS_RANDOM: {
+        if (a1 == 0) return 0;
+        if (!guest_range_ok(a0, a1)) return SILVER_SYSCALL_ERROR;
+        uint8_t *dst = (uint8_t *)(uintptr_t)a0;
+        size_t want = (size_t)a1;
+        ssize_t got = getrandom(dst, want, 0);
+        if (got == (ssize_t)want) return (uint64_t)want;
+        uint64_t x = now_ns() ^ ((uint64_t)getpid() << 32) ^ (uint64_t)start_ns;
+        for (size_t i = 0; i < want; i++) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            dst[i] = (uint8_t)x;
+        }
+        return (uint64_t)want;
+    }
+    case SYS_PCI_READ:
+        if (!sk_net_enabled) return SILVER_SYSCALL_ERROR;
+        return sk_pci_read32(sk_ctrl(), a0);
+    case SYS_PCI_WRITE:
+        if (!sk_net_enabled) return SILVER_SYSCALL_ERROR;
+        sk_pci_write32(sk_ctrl(), a0, (uint32_t)a1);
+        return 0;
     case SYS_CONSOLE_SET:
         return 0;
     case SYS_TASK_ALIVE:
@@ -1013,6 +1607,13 @@ static int install_guest_trap(void) {
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSYS, &sa, NULL) != 0) return -1;
 
+    struct sigaction segv;
+    memset(&segv, 0, sizeof(segv));
+    segv.sa_sigaction = sigsegv_handler;
+    segv.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&segv.sa_mask);
+    if (sigaction(SIGSEGV, &segv, NULL) != 0) return -1;
+
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
     if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) {
         /* Older kernels expose the same operation through prctl. */
@@ -1154,6 +1755,17 @@ int main(int argc, char **argv) {
         memset(ipc_state, 0, sizeof(*ipc_state));
         ipc_ensure_self();
         ipc_set_self_program(program_id_for_path(argv[1]), arg);
+    }
+    if (sk_shared_setup() != 0) {
+        fprintf(stderr, "skernel: shared net bridge setup failed\n");
+    } else {
+        pid_t emu = fork();
+        if (emu == 0) {
+            sk_emulator_main();
+            _exit(0);
+        }
+        if (emu > 0) sk_net_enabled = 1;
+        else fprintf(stderr, "skernel: net bridge fork failed: %s\n", strerror(errno));
     }
     if (load_guest(argv[1], &entry, &sp) != 0) return 1;
     if (install_guest_trap() != 0) {

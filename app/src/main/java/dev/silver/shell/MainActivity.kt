@@ -1,5 +1,6 @@
 package dev.silver.shell
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -69,11 +70,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val commandRequest = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val autostart = intent?.getBooleanExtra("autostart", false) == true
-        val initialCommand = intent?.getStringExtra("command")
+        commandRequest.value = intent?.getStringExtra("command")
+        val initialCommand = commandRequest.value
         val exportAfterStart = intent?.getBooleanExtra("export_log", false) == true
         if (exportAfterStart) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -90,9 +94,24 @@ class MainActivity : ComponentActivity() {
             SilverTheme {
                 ShellScreen(
                     autostart = autostart,
-                    initialCommand = initialCommand,
+                    initialCommand = commandRequest.value ?: initialCommand,
                     exportAfterStart = exportAfterStart,
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("autostart", false) && !NativeRuntime.running.value) {
+            NativeRuntime.start(applicationContext)
+        }
+        intent.getStringExtra("command")?.let { command ->
+            if (NativeRuntime.running.value) {
+                NativeRuntime.send(command)
+            } else {
+                commandRequest.value = command
             }
         }
     }
@@ -136,10 +155,15 @@ fun ShellScreen(
     LaunchedEffect(autostart) {
         if (autostart && !running) NativeRuntime.start(context)
     }
+    LaunchedEffect(initialCommand) {
+        if (!initialCommand.isNullOrBlank()) pendingCommand.value = initialCommand
+    }
     LaunchedEffect(running, pendingCommand.value) {
         val pending = pendingCommand.value
         if (running && !pending.isNullOrBlank()) {
-            delay(500)
+            // Let silverd bring up net_driver/net_server/howl before the
+            // first queued command runs.
+            delay(2500)
             if (sendCommand(pending)) pendingCommand.value = null
         }
     }

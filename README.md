@@ -87,11 +87,28 @@ with the debug APK installed via `adb install -r`:
   (`skernel-0.10`) report no PCIe ECAM window, the native `net_driver` prints
   `VIRTIO-NET NOT FOUND`, exits `STATUS_NOT_APPLICABLE`, and `silverd` parks
   both `net_driver` and its dependent `net_server` with zero restarts.
-  Verified settled `svc` state: `scout`/`howl` running, `net_driver`,
-  `net_server`, `howler` down with `restarts 0`; `ps` shows only
-  `silverd`, `scout`, `howl`.
-  A real host-backed network bridge (actual TCP/UDP services) is still future
-  work, as are broadcast services.
+- Real host-backed networking (`skernel-0.11`): `libskernel.so` now emulates
+  one modern virtio-net PCI function (1af4:1041) at 0:1.0 backed by shared
+  DMA memory `0x50000000..` and a trap-and-emulated BAR4 (`0x51000000`,
+  decoded from its SIGSEGV handler). `net_driver` and `net_server` are staged
+  as ordinary Silver ELFs and run unchanged: `VIRTIO-NET FOUND ON PCI 0:1.0`,
+  queues of 16 descriptors, device MAC read from config, mailbox attached.
+  A separate host child process (`runtime/skernel/net_bridge.h`) translates
+  guest Ethernet frames to ordinary unprivileged Android sockets: ARP for the
+  gateway/DNS addresses, ICMP echo replies, DNS A queries via a UDP fallback
+  to the host resolver, TCP proxying with MSS/sequence/window handling and
+  UDP relay. Verified on the Realme (`2c0f09d9`) over the app's socket
+  network:
+  - `ping 10.0.2.2` -> `PING 10.0.2.2: OK`
+  - `dns example.com` -> `example.com -> 104.20.23.154`
+  - `wget http://example.com` -> `HTTP 200, 577 bytes -> /tmp/index.html`
+  - `svc` -> `scout`/`howl`/`net_driver`/`net_server` running with
+    `restarts 0`, `howler down`.
+  Note: Android's global Restricted networking mode (or background firewall)
+  denies `socket()` with EPERM/ECONNREFUSED inside app processes (including
+  `Os.socket`); the bridge logs `[net-bridge] host socket blocked` and
+  reports resolution failure instead of hanging. Broadcast service discovery
+  remains future work.
 
 ## Build
 
@@ -150,7 +167,9 @@ VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
 ```
 runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
 app/src/main/assets/silver/silvershell static Silver shell asset
-app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout,net_driver,howler}  spawned ELFs
+app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout,net_driver,net_server,howler}  spawned ELFs
+runtime/skernel/net_bridge.h           host socket bridge used by the emulated virtio-net
+runtime/skernel/tests/net_bridge_test.c  host tests for ARP/ICMP/DNS/TCP/UDP translation
 app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
 app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
 tools/build-skernel.sh                 rebuilds libskernel.so
