@@ -81,7 +81,7 @@ object LogWriter {
                     append("WerewolfOS / SilverAPK native runtime log\n")
                     fallbackLines.forEach { appendLine(it) }
                 }
-            val name = "silver-${stampFormat.get()!!.format(Date())}.log"
+            val name = "silver-${stampFormat.get()!!.format(Date())}.txt"
             exportBytes(context, name, content.toByteArray(Charsets.UTF_8))
         }
 
