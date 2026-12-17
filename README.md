@@ -88,6 +88,11 @@ with the debug APK installed via `adb install -r`:
   permission), and `op=6` starts an AOSP Settings activity via `Intent`
   (`result=intent-started:android.settings.SETTINGS`; `dumpsys window`
   confirmed focus moved to `com.android.settings/.SubSettings`).
+- Shared PCM audio ring (`0xA0000`, mono 16-bit 44100 Hz): guest `aospcmd`
+  queues a 440 Hz square wave (22050 bytes); the APK drains it into an
+  `AudioTrack` and acks `op=audio-pcm result=played ... total=22050`.
+  Verified on Realme: `dumpsys audio` lists
+  `AudioPlaybackConfiguration ... type:android.media.AudioTrack u/pid:10367/... package:dev.silver.shell`.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

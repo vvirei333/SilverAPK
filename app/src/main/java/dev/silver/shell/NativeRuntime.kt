@@ -149,7 +149,7 @@ object NativeRuntime {
                     if (raf.length() != 0x100000L) raf.setLength(0x100000L)
                     raf.seek(0)
                     raf.write(ByteArray(32))
-                    for (off in listOf(0x80000L, 0x90000L)) {
+                    for (off in listOf(0x80000L, 0x90000L, 0xA0000L)) {
                         raf.seek(off)
                         raf.write(ByteArray(16))
                     }

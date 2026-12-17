@@ -10,7 +10,10 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.ToneGenerator
 import android.os.VibrationEffect
 import android.os.VibratorManager
@@ -65,6 +68,8 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private val mainHandler = Handler(Looper.getMainLooper())
     private var notifyId = 4200
     private var channelReady = false
+    private var audioTrack: AudioTrack? = null
+    private var audioTotal = 0L
 
     init {
         holder.addCallback(this)
@@ -110,6 +115,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     frame++
                 }
                 processCommands()
+                processAudio()
             } catch (_: Throwable) {
             } finally {
                 if (canvas != null) runCatching { holder.unlockCanvasAndPost(canvas) }
@@ -148,6 +154,68 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 tail = (tail + 1) % CMD_SLOTS
                 buf.putInt(CMD_OFF + 4, tail)
                 mainHandler.post { executeHostCommand(op, message) }
+            }
+        }
+    }
+
+    private fun ensureAudioTrack(): AudioTrack? {
+        audioTrack?.let { return it }
+        return runCatching {
+            val minBuf = AudioTrack.getMinBufferSize(
+                AUDIO_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(4096) * 2
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(AUDIO_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build(),
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+            audioTrack = track
+            track
+        }.getOrNull()
+    }
+
+    private fun processAudio() {
+        val buf = shared ?: return
+        val write = buf.getInt(AUDIO_OFF)
+        val read = buf.getInt(AUDIO_OFF + 4)
+        var avail = write - read
+        if (avail <= 0) return
+        val track = ensureAudioTrack() ?: return
+        var played = 0
+        while (avail > 0) {
+            val pos = (read + played) % AUDIO_CAP
+            val chunk = minOf(avail, AUDIO_CAP - pos, 4096)
+            val bytes = ByteArray(chunk)
+            val dup = buf.duplicate()
+            dup.position(AUDIO_DATA + pos)
+            dup.get(bytes, 0, chunk)
+            val n = track.write(bytes, 0, chunk, AudioTrack.WRITE_NON_BLOCKING)
+            if (n <= 0) break
+            played += n
+            avail -= n
+        }
+        if (played > 0) {
+            buf.putInt(AUDIO_OFF + 4, read + played)
+            audioTotal += played
+            runCatching {
+                File(sfs, "host-ack.txt").appendText(
+                    "${System.currentTimeMillis()} op=audio-pcm result=played bytes=$played total=$audioTotal\n",
+                )
             }
         }
     }
@@ -338,5 +406,9 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         const val OP_VIBRATE = 5
         const val OP_INTENT = 6
         const val CHANNEL_ID = "silver_host_bridge"
+        const val AUDIO_OFF = 0xA0000
+        const val AUDIO_DATA = 0xA0010
+        const val AUDIO_CAP = 32768
+        const val AUDIO_RATE = 44100
     }
 }
