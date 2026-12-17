@@ -1083,6 +1083,52 @@ static uint64_t spawn_image(const char *path, uint64_t program, uint64_t argumen
     return (uint64_t)pid;
 }
 
+/* Host Android/Linux binary spawn used by `linuxrun` evaluation inside the
+   APK sandbox. The path is a host absolute path (for example
+   /system/bin/app_process64); argv[0] is the path and optional packed
+   NUL-separated args become argv[1..]. The child keeps the app UID/SELinux
+   domain and inherits stdio so its output reaches the APK session log. */
+static uint64_t spawn_linux(const char *host_path, const char *packed, size_t packed_len) {
+    if (!host_path[0] || access(host_path, X_OK) != 0) return SILVER_SYSCALL_ERROR;
+    if (packed_len > 512) return SILVER_SYSCALL_ERROR;
+    pid_t pid = fork();
+    if (pid < 0) return SILVER_SYSCALL_ERROR;
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() == 1) _exit(127);
+        const char *linux_data = getenv("SKERNEL_LINUX_DATA");
+        if (linux_data && linux_data[0]) setenv("ANDROID_DATA", linux_data, 1);
+        char store[513];
+        if (packed_len > 0) memcpy(store, packed, packed_len);
+        store[packed_len] = '\0';
+        char *argv[20];
+        int argc = 0;
+        argv[argc++] = (char *)host_path;
+        size_t pos = 0;
+        while (pos < packed_len && argc < 18) {
+            while (pos < packed_len && store[pos] == '\0') pos++;
+            if (pos >= packed_len) break;
+            argv[argc++] = &store[pos];
+            while (pos < packed_len && store[pos] != '\0') pos++;
+        }
+        argv[argc] = NULL;
+        execv(host_path, argv);
+        int err = errno;
+        char msg[256];
+        int n = snprintf(msg, sizeof(msg), "[skernel] linux exec %s failed: %s\n",
+                         host_path, strerror(err));
+        if (n > 0) raw_write_all(2, msg, (size_t)n);
+        _exit(127);
+    }
+    if (!remember_child(pid)) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return SILVER_SYSCALL_ERROR;
+    }
+    ipc_register_pid(pid, 0, 0);
+    return (uint64_t)pid;
+}
+
 static uint64_t spawn_program(uint64_t program, uint64_t argument, const char *args,
                               struct sigcontext *sc) {
     /* The init supervisor and the interactive shell are singletons: a stray
@@ -1283,6 +1329,21 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         if (va == MAP_FAILED) return SILVER_SYSCALL_ERROR;
         mapped = (uint64_t)(uintptr_t)va;
         return mapped;
+    }
+    case SYS_SPAWN_LINUX_PATH: {
+        char path[400];
+        if (read_guest_cstr(a0, path, sizeof(path)) < 0) return SILVER_SYSCALL_ERROR;
+        return spawn_linux(path, "", 0);
+    }
+    case SYS_SPAWN_LINUX_ARGS: {
+        char path[400];
+        if (read_guest_cstr(a0, path, sizeof(path)) < 0) return SILVER_SYSCALL_ERROR;
+        if (a2 > 512) return SILVER_SYSCALL_ERROR;
+        char packed[513];
+        if (a2 > 0 && !guest_range_ok(a1, a2)) return SILVER_SYSCALL_ERROR;
+        if (a2 > 0) memcpy(packed, (const void *)(uintptr_t)a1, (size_t)a2);
+        packed[a2] = '\0';
+        return spawn_linux(path, packed, (size_t)a2);
     }
     case SYS_SPAWN_PATH: {
         char guest[SILVER_PATH_MAX], host[1400];

@@ -98,6 +98,17 @@ with the debug APK installed via `adb install -r`:
   device; bundled Silver ELF `keyprobe` (`run /sfs/keyprobe`) reads them via
   syscall-130 mapping. Verified on Realme: `keyprobe: key code=20 action=1`,
   `code=23 action=0/1` (DPAD_CENTER), `code=24 action=0/1` (VOLUME_UP).
+- AOSP framework evaluation in the APK sandbox (`SYS_SPAWN_LINUX_ARGS` /
+  `linuxrun`): `libskernel.so` can fork/exec host Android binaries with app
+  UID/SELinux and inherited stdio; `NativeRuntime` stages `hello_aosp.dex`
+  read-only, points `CLASSPATH` at it and `ANDROID_DATA` at the app files
+  cache. Verified on Realme via guest command
+  `linuxrun /system/bin/app_process64 /system/bin HelloAosp`: ART 2.1.0 loads
+  `android.app.ActivityThread`, `ApplicationPackageManager`,
+  `WindowManager`, `InputManager` and `services.jar` classes
+  `SystemServer` (46 methods), `WindowManagerService` (471),
+  `ActivityManagerService` (717), `PowerManagerService` (309),
+  `PhoneWindowManager` (348), `PackageManagerService` (329).
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

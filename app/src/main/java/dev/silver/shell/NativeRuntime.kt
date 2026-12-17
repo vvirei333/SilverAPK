@@ -143,6 +143,16 @@ object NativeRuntime {
                         probe.setReadable(true, true)
                     }
                 }
+                val helloDex = File(context.filesDir, "hello_aosp.dex")
+                runCatching {
+                    if (helloDex.exists()) helloDex.setWritable(true, true)
+                    context.assets.open("silver/hello_aosp.dex").use { input ->
+                        helloDex.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    helloDex.setReadable(true, true)
+                    helloDex.setWritable(false, false)
+                }
+                File(context.filesDir, "dalvik-cache").mkdirs()
                 val display = File(root, "dev/display")
                 display.parentFile?.mkdirs()
                 java.io.RandomAccessFile(display, "rw").use { raf ->
@@ -166,6 +176,8 @@ object NativeRuntime {
                 builder.environment()["SKERNEL_PROGS"] = programsDir(context).absolutePath
                 val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
                 val metrics = context.resources.displayMetrics
+                builder.environment()["SKERNEL_LINUX_DATA"] = context.filesDir.absolutePath
+                builder.environment()["CLASSPATH"] = helloDex.absolutePath
                 builder.environment()["SKERNEL_PLATFORM"] =
                     "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
                     "(${android.os.Build.DEVICE}) / Android ${android.os.Build.VERSION.RELEASE} " +
