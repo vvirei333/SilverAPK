@@ -93,6 +93,7 @@
 #define SYS_SPAWN_ARGS_CONSOLE 105
 #define SYS_PLATFORM_INFO 109
 #define SYS_KLOG 110
+#define SYS_UART_INFO 111
 #define SYS_SPAWN_LINUX_ARGS 116
 #define SYS_DRIVER_BOUND 104
 
@@ -752,9 +753,15 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
            still calls the protocol step, so accept it. */
         return 0;
     case SYS_DRIVER_BOUND:
-        /* Host hardware devices are not bound through the Silver MMIO model;
-           silverd uses this to skip e.g. the UART howler driver. */
-        return 0;
+        /* Howler (program 4) is bound so silverd starts the real UART driver
+           asset; that driver queries SYS_UART_INFO, finds no PL011 on the
+           app host and exits STATUS_NOT_APPLICABLE, which parks it cleanly.
+           No other hardware driver is bound in the app sandbox. */
+        return a0 == 4 ? 1 : 0;
+    case SYS_UART_INFO:
+        /* No PL011/GENI/NS16550 console range is exposed to the guest; the
+           runtime console is the app process's own stdin/stdout pipe. */
+        return SILVER_SYSCALL_ERROR;
     case SYS_CONSOLE_SET:
         return 0;
     case SYS_TASK_ALIVE:

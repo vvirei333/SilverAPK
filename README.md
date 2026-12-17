@@ -77,7 +77,12 @@ with the debug APK installed via `adb install -r`:
   one with a new task id while keeping the same app stdin/stdout. Repeated
   `bg silverd` / `spawn howl` return the existing singleton task instead of
   starting a second shell on the same pipe, and a reaped child's table slot is
-  cleared so restarts do not consume task-table entries.
+  cleared so restarts do not consume task-table entries. The packaged UART
+  `howler` driver (program 4, built from `uart_driver`) is started, queries
+  `SYS_UART_INFO` (`skernel-0.8` reports no host PL011), exits
+  `STATUS_NOT_APPLICABLE`, and `silverd` parks it as
+  `howler not present on this platform; disabled` (`svc`: `howler down
+  restarts 0`) instead of retrying forever.
   Not yet bundled: `net_driver`, `net_server` (their binaries are absent from
   the app assets; `svc` shows them down with retry backoff). Broadcast and
   host network services are still future work.
@@ -139,7 +144,7 @@ VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
 ```
 runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
 app/src/main/assets/silver/silvershell static Silver shell asset
-app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout}  spawned ELFs
+app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout,howler}  spawned ELFs
 app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
 app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
 tools/build-skernel.sh                 rebuilds libskernel.so
