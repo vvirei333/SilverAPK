@@ -30,10 +30,12 @@ object NativeRuntime {
 
     val log = MutableStateFlow<List<String>>(emptyList())
     val running = MutableStateFlow(false)
+    val sessionName = MutableStateFlow<String?>(null)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var process: Process? = null
     private var writer: OutputStream? = null
+    private var sessionFile: File? = null
 
     private val ansi = Regex("\u001B(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\u0007]*(?:\u0007|\u001B\\\\)|[()][A-Z0-9])")
 
@@ -42,6 +44,7 @@ object NativeRuntime {
         if (clean.isEmpty()) return
         Log.i(TAG, clean.take(1000))
         log.update { previous -> (previous + clean).takeLast(MAX_LOG_LINES) }
+        LogWriter.append(sessionFile, clean.take(2000))
     }
 
     fun clear() {
@@ -81,6 +84,11 @@ object NativeRuntime {
         running.value = true
         scope.launch {
             try {
+                val session = LogWriter.newSession(context)
+                sessionFile = session
+                sessionName.value = session.name
+                LogWriter.header(session, "runtime", RUNTIME_VERSION)
+                LogWriter.header(session, "package", context.packageName)
                 val (skernel, shell) = prepare(context).getOrThrow()
                 val root = File(context.filesDir, "root").apply { mkdirs() }
                 File(root, "sfs").mkdirs()
@@ -89,6 +97,9 @@ object NativeRuntime {
                 if (!readme.isFile) {
                     readme.writeText("WerewolfOS native Silver shell running in SilverAPK (no VM).\n")
                 }
+                LogWriter.header(session, "root", root.absolutePath)
+                LogWriter.header(session, "shell", shell.absolutePath)
+                append("log: Download/WerewolfOS is the export target; session ${session.name}")
                 append("native: launching Silver userspace (skernel, no VM)")
                 append("native: ${shell.absolutePath}")
                 val builder = ProcessBuilder(skernel.absolutePath, shell.absolutePath)
@@ -139,10 +150,20 @@ object NativeRuntime {
         runCatching { writer?.close() }
         writer = null
         if (current != null) {
+            append("[stop requested]")
             current.destroy()
             if (!current.waitFor(500, TimeUnit.MILLISECONDS)) current.destroyForcibly()
         }
     }
+
+    fun exportLog(context: Context): Result<LogWriter.ExportResult> =
+        LogWriter.export(context, sessionFile, log.value)
+
+    fun shareLog(context: Context): Result<LogWriter.ExportResult> =
+        LogWriter.share(context, sessionFile, log.value)
+
+    fun copyLog(context: Context): Boolean =
+        LogWriter.copy(context, sessionFile, log.value)
 
     private fun sanitize(raw: String): String {
         val noAnsi = raw.replace(ansi, "")

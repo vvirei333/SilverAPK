@@ -178,8 +178,9 @@ static int normalize_guest_path(const char *path, char *out, size_t cap) {
     size_t used = 0;
     out[used++] = '/';
     for (int i = 0; i < count; i++) {
-        if (used + 1 + lengths[i] >= cap) return -1;
-        out[used++] = '/';
+        size_t need = lengths[i] + (i > 0 ? 1 : 0);
+        if (used + need + 1 > cap) return -1;
+        if (i > 0) out[used++] = '/';
         memcpy(out + used, parts[i], lengths[i]);
         used += lengths[i];
     }

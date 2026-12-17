@@ -2,6 +2,7 @@ package dev.silver.shell
 
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,8 +23,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
@@ -33,6 +37,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -42,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,7 +60,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.silver.shell.ui.SilverTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,9 +72,25 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         val autostart = intent?.getBooleanExtra("autostart", false) == true
         val initialCommand = intent?.getStringExtra("command")
+        val exportAfterStart = intent?.getBooleanExtra("export_log", false) == true
+        if (exportAfterStart) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                delay(3500)
+                val result = NativeRuntime.exportLog(applicationContext)
+                Log.i(
+                    "SilverAPK",
+                    "export-check: " + (result.getOrNull()?.relativePath
+                        ?: result.exceptionOrNull()?.toString()),
+                )
+            }
+        }
         setContent {
             SilverTheme {
-                ShellScreen(autostart = autostart, initialCommand = initialCommand)
+                ShellScreen(
+                    autostart = autostart,
+                    initialCommand = initialCommand,
+                    exportAfterStart = exportAfterStart,
+                )
             }
         }
     }
@@ -76,13 +103,21 @@ class MainActivity : ComponentActivity() {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ShellScreen(autostart: Boolean = false, initialCommand: String? = null) {
+fun ShellScreen(
+    autostart: Boolean = false,
+    initialCommand: String? = null,
+    exportAfterStart: Boolean = false,
+) {
     val context = LocalContext.current
     val running by NativeRuntime.running.collectAsStateWithLifecycle()
     val log by NativeRuntime.log.collectAsStateWithLifecycle()
+    val session by NativeRuntime.sessionName.collectAsStateWithLifecycle()
     val logState = rememberLazyListState()
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     var command by rememberSaveable { mutableStateOf("") }
     val pendingCommand = rememberSaveable { mutableStateOf(initialCommand) }
+    var autoExported by rememberSaveable { mutableStateOf(false) }
     val device = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
 
@@ -99,9 +134,25 @@ fun ShellScreen(autostart: Boolean = false, initialCommand: String? = null) {
     LaunchedEffect(log.size) {
         if (log.isNotEmpty()) logState.animateScrollToItem(log.lastIndex)
     }
+    LaunchedEffect(exportAfterStart, running, log.size) {
+        if (exportAfterStart && running && !autoExported && log.isNotEmpty()) {
+            delay(1200)
+            autoExported = true
+            NativeRuntime.exportLog(context)
+                .onSuccess {
+                    NativeRuntime.append("export: ${it.relativePath}")
+                    snackbar.showSnackbar("Saved to ${it.relativePath}")
+                }
+                .onFailure {
+                    Log.i("SilverAPK", "export auto failed: ${it.message}")
+                    snackbar.showSnackbar("Export failed: ${it.message}")
+                }
+        }
+    }
 
     Scaffold(
         modifier = Modifier.imePadding(),
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = {
@@ -156,6 +207,13 @@ fun ShellScreen(autostart: Boolean = false, initialCommand: String? = null) {
                             )
                         }
                     }
+                    Text(
+                        session?.let { "log: $it · ${log.size} visible lines" }
+                            ?: "log: a timestamped session log starts with Start",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { NativeRuntime.start(context) },
@@ -180,6 +238,58 @@ fun ShellScreen(autostart: Boolean = false, initialCommand: String? = null) {
                             Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("Clear")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    NativeRuntime.exportLog(context)
+                                        .onSuccess {
+                                            snackbar.showSnackbar("Saved to ${it.relativePath}")
+                                        }
+                                        .onFailure {
+                                            snackbar.showSnackbar("Export failed: ${it.message}")
+                                        }
+                                }
+                            },
+                            enabled = log.isNotEmpty() || session != null,
+                        ) {
+                            Icon(Icons.Rounded.SaveAlt, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Export")
+                        }
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    NativeRuntime.shareLog(context)
+                                        .onSuccess { snackbar.showSnackbar("Shared ${it.name}") }
+                                        .onFailure {
+                                            snackbar.showSnackbar("Share failed: ${it.message}")
+                                        }
+                                }
+                            },
+                            enabled = log.isNotEmpty() || session != null,
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share")
+                        }
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    if (NativeRuntime.copyLog(context)) {
+                                        snackbar.showSnackbar("Log copied to clipboard")
+                                    } else {
+                                        snackbar.showSnackbar("Nothing to copy yet")
+                                    }
+                                }
+                            },
+                            enabled = log.isNotEmpty(),
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy")
                         }
                     }
                 }

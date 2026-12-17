@@ -1,8 +1,4 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="SilverAPK — native Silver/WerewolfOS runtime for Android" width="100%">
-</p>
-
-<p align="center">
   <img alt="Platform: Android arm64" src="https://img.shields.io/badge/platform-Android%20arm64-3ddc84?style=flat-square&logo=android&logoColor=white">
   <img alt="Runtime: native, no VM" src="https://img.shields.io/badge/runtime-native%20%2F%20no%20VM-475569?style=flat-square">
   <img alt="Guest: Silver ELF" src="https://img.shields.io/badge/guest-Silver%20ELF-334155?style=flat-square">
@@ -38,7 +34,12 @@ with the debug APK installed via `adb install -r`:
   `Silver Microkernel 1.0.3`, `Platform: Android host / SilverAPK native`) and
   the `howl ready. Type 'help' for commands.` prompt.
 - Typed/forwarded input works: `am start ... --ez autostart true --es command help`
-  produced the full Howl command list in `adb logcat -s SilverAPK`.
+  produced the full Howl command list in `adb logcat -s SilverAPK` (no
+  Wolfser command remains in the rebuilt shell).
+- Convenient logging: each run writes a timestamped session log to app
+  storage (`Documents/logs/silver-*.log`, last 12 kept); `Export`, `Share`
+  and `Copy` publish it via MediaStore into `Download/WerewolfOS/` (shown in the system
+  Files/Documents app).
 - `skernel` currently bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info, memory info (v1/v2), health,
   register/unregister/lookup (single-process stubs), task-list/receive (stubs),
