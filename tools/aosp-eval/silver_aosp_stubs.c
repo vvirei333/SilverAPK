@@ -104,3 +104,56 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
         if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives SystemServer.startMemtrackProxyService failed");
     }
 }
+
+static void hook_pm_nativeInit(JNIEnv *env, jobject thiz) {
+    (void)env; (void)thiz;
+    fprintf(stderr, "SYSHOOK: PowerManagerService.nativeInit noop\n");
+    fflush(stderr);
+}
+static void hook_pm_nativeSetAutoSuspend(JNIEnv *env, jclass clazz, jboolean enable) {
+    (void)env; (void)clazz; (void)enable;
+    fprintf(stderr, "SYSHOOK: PowerManagerService.nativeSetAutoSuspend noop\n");
+    fflush(stderr);
+}
+static jboolean hook_pm_nativeSetPowerMode(JNIEnv *env, jclass clazz, jint mode, jboolean enabled) {
+    (void)env; (void)clazz; (void)mode; (void)enabled;
+    fprintf(stderr, "SYSHOOK: PowerManagerService.nativeSetPowerMode noop\n");
+    fflush(stderr);
+    return JNI_TRUE;
+}
+static void hook_pm_nativeSetPowerBoost(JNIEnv *env, jclass clazz, jint boost, jint duration) {
+    (void)env; (void)clazz; (void)boost; (void)duration;
+    fprintf(stderr, "SYSHOOK: PowerManagerService.nativeSetPowerBoost noop\n");
+    fflush(stderr);
+}
+static void hook_pm_nativeAcquireSuspendBlocker(JNIEnv *env, jclass clazz, jstring name) {
+    (void)env; (void)clazz; (void)name;
+}
+static void hook_pm_nativeReleaseSuspendBlocker(JNIEnv *env, jclass clazz, jstring name) {
+    (void)env; (void)clazz; (void)name;
+}
+static jboolean hook_pm_nativeForceSuspend(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeInstallPowerManagerHooks(
+    JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    jclass pm = (*env)->FindClass(env, "com/android/server/power/PowerManagerService");
+    if (pm == NULL) return;
+    JNINativeMethod m[] = {
+        {"nativeInit", "()V", (void *)hook_pm_nativeInit},
+        {"nativeSetAutoSuspend", "(Z)V", (void *)hook_pm_nativeSetAutoSuspend},
+        {"nativeSetPowerMode", "(IZ)Z", (void *)hook_pm_nativeSetPowerMode},
+        {"nativeSetPowerBoost", "(II)V", (void *)hook_pm_nativeSetPowerBoost},
+        {"nativeAcquireSuspendBlocker", "(Ljava/lang/String;)V", (void *)hook_pm_nativeAcquireSuspendBlocker},
+        {"nativeReleaseSuspendBlocker", "(Ljava/lang/String;)V", (void *)hook_pm_nativeReleaseSuspendBlocker},
+        {"nativeForceSuspend", "()Z", (void *)hook_pm_nativeForceSuspend},
+    };
+    jint rc = (*env)->RegisterNatives(env, pm, m, 7);
+    if (rc != 0) {
+        jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
+        if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives PowerManagerService hooks failed");
+    }
+}

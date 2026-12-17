@@ -169,18 +169,25 @@ with the debug APK installed via `adb install -r`:
   `libicui18n`, `libicu`, `libandroidicu`) from `nativeLibraryDir`, then
   `System.load("/system/lib64/libandroid_servers.so")` succeeds. CLASSPATH
   includes `services.jar`, staged `services_classes2.dex`/`classes3.dex`,
-  `service-art.jar`, `service-crashrecovery.jar` and `org.lineageos.platform.jar`.
-  JNI `RegisterNatives` hooks cover `SystemProperties.native_set`,
-  `SystemServer.startMemtrackProxyService`, `startIncrementalService` and
-  `setIncrementalServiceSystemReady`; local `IServiceManager` + fake
-  `apexservice` are installed. Real `com.android.server.SystemServer.main`
-  enters `startBootstrapServices` and publishes local services
-  `system_server_dumper`, `protolog_configuration`, `platform_compat`,
-  `platform_compat_native`, `file_integrity`, `device_identifiers`,
-  `feature_flags`, `uri_grants`, `powerstats`, `activity_task`,
-  `batterystats`, `appops`, `dataloader_manager`; then crashes SIGSEGV
-  entering `PowerManagerService`. No `zygote64`, SystemUI, Launcher or
-  first frame yet.
+  `service-art.jar`, `service-crashrecovery.jar` (contains
+  `PackageWatchdog`) and `org.lineageos.platform.jar`. JNI `RegisterNatives`
+  hooks cover `SystemProperties.native_set`,
+  `SystemServer.startMemtrackProxyService`/`startIncrementalService`/
+  `setIncrementalServiceSystemReady`, and all 7 `PowerManagerService`
+  natives (`nativeInit`, `nativeSetAutoSuspend`, `nativeSetPowerMode`,
+  `nativeSetPowerBoost`, `nativeAcquireSuspendBlocker`,
+  `nativeReleaseSuspendBlocker`, `nativeForceSuspend`); local
+  `IServiceManager` + fake `apexservice` are installed. Real
+  `com.android.server.SystemServer.main` enters `startBootstrapServices` and
+  publishes local services `system_server_dumper`, `protolog_configuration`,
+  `platform_compat`, `platform_compat_native`, `file_integrity`,
+  `device_identifiers`, `feature_flags`, `uri_grants`, `powerstats`,
+  `activity_task`, `batterystats`, `appops`, `dataloader_manager`, `power`,
+  `thermalservice`, `recovery`, `lights`, `display`. It then aborts with
+  `Assertion failed: gSuspendControl == nullptr` in the native
+  `PowerManagerService-JNI` (libandroid_servers, BatteryStats worker thread)
+  while still inside `startBootstrapServices`. No `zygote64`, SystemUI,
+  Launcher or first frame yet.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

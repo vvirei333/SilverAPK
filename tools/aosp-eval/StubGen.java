@@ -60,6 +60,8 @@ public class StubGen {
         instSp.visitEnd();
         MethodVisitor instSs = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallSystemServerHooks", "()V", null, null);
         instSs.visitEnd();
+        MethodVisitor instPm = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallPowerManagerHooks", "()V", null, null);
+        instPm.visitEnd();
         cw.visitEnd();
         Path out = Paths.get(outDir, internalName + ".class");
         Files.createDirectories(out.getParent());
