@@ -68,6 +68,8 @@ public class SystemServerProbe {
             System.out.println("SystemServerProbe: installed SystemServer.startMemtrackProxyService noop hook after libandroid_servers");
             sc.getMethod("nativeInstallPowerManagerHooks").invoke(null);
             System.out.println("SystemServerProbe: installed PowerManagerService native hooks after libandroid_servers");
+            sc.getMethod("nativeInstallBatteryStatsHooks").invoke(null);
+            System.out.println("SystemServerProbe: installed BatteryStatsService native hooks after libandroid_servers");
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("SystemServerProbe: install SystemServer hooks FAIL " + c);

@@ -157,3 +157,29 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
         if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives PowerManagerService hooks failed");
     }
 }
+
+static jint hook_bss_nativeWaitWakeup(JNIEnv *env, jclass clazz, jobject buffer) {
+    (void)env; (void)clazz; (void)buffer;
+    fprintf(stderr, "SYSHOOK: BatteryStatsService.nativeWaitWakeup -> -1\n");
+    fflush(stderr);
+    return -1;
+}
+static void hook_bss_getRailEnergyPowerStats(JNIEnv *env, jclass clazz, jobject stats) {
+    (void)env; (void)clazz; (void)stats;
+}
+
+JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeInstallBatteryStatsHooks(
+    JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    jclass bs = (*env)->FindClass(env, "com/android/server/am/BatteryStatsService");
+    if (bs == NULL) return;
+    JNINativeMethod m[] = {
+        {"nativeWaitWakeup", "(Ljava/nio/ByteBuffer;)I", (void *)hook_bss_nativeWaitWakeup},
+        {"getRailEnergyPowerStats", "(Lcom/android/internal/os/RailStats;)V", (void *)hook_bss_getRailEnergyPowerStats},
+    };
+    jint rc = (*env)->RegisterNatives(env, bs, m, 2);
+    if (rc != 0) {
+        jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
+        if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives BatteryStatsService hooks failed");
+    }
+}

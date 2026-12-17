@@ -173,21 +173,22 @@ with the debug APK installed via `adb install -r`:
   `PackageWatchdog`) and `org.lineageos.platform.jar`. JNI `RegisterNatives`
   hooks cover `SystemProperties.native_set`,
   `SystemServer.startMemtrackProxyService`/`startIncrementalService`/
-  `setIncrementalServiceSystemReady`, and all 7 `PowerManagerService`
-  natives (`nativeInit`, `nativeSetAutoSuspend`, `nativeSetPowerMode`,
-  `nativeSetPowerBoost`, `nativeAcquireSuspendBlocker`,
-  `nativeReleaseSuspendBlocker`, `nativeForceSuspend`); local
-  `IServiceManager` + fake `apexservice` are installed. Real
-  `com.android.server.SystemServer.main` enters `startBootstrapServices` and
-  publishes local services `system_server_dumper`, `protolog_configuration`,
-  `platform_compat`, `platform_compat_native`, `file_integrity`,
-  `device_identifiers`, `feature_flags`, `uri_grants`, `powerstats`,
-  `activity_task`, `batterystats`, `appops`, `dataloader_manager`, `power`,
-  `thermalservice`, `recovery`, `lights`, `display`. It then aborts with
-  `Assertion failed: gSuspendControl == nullptr` in the native
-  `PowerManagerService-JNI` (libandroid_servers, BatteryStats worker thread)
-  while still inside `startBootstrapServices`. No `zygote64`, SystemUI,
-  Launcher or first frame yet.
+  `setIncrementalServiceSystemReady`, all 7 `PowerManagerService` natives and
+  `BatteryStatsService.nativeWaitWakeup` (returns `-1`, stops the
+  `BatteryStats_wakeupReason` thread before native `getSuspendControl`) /
+  `getRailEnergyPowerStats`; local `IServiceManager` + fake `apexservice` are
+  installed. Real `com.android.server.SystemServer.main` enters
+  `startBootstrapServices` and publishes local services
+  `system_server_dumper`, `protolog_configuration`, `platform_compat`,
+  `platform_compat_native`, `file_integrity`, `device_identifiers`,
+  `feature_flags`, `uri_grants`, `powerstats`, `activity_task`,
+  `batterystats`, `appops`, `dataloader_manager`, `power`, `thermalservice`,
+  `recovery`, `lights`, `display`, then reaches boot phase 100. It fails in
+  `DisplayManagerService.onBootPhase(100)`:
+  `Timeout waiting for default display to be initialized. DefaultDisplay=null,
+  mVirtualDisplayAdapter=...` because no real display/SurfaceFlinger display
+  adapter is available in the app process. No `zygote64`, SystemUI, Launcher
+  or first frame yet.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

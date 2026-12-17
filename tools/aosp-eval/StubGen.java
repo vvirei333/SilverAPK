@@ -62,6 +62,8 @@ public class StubGen {
         instSs.visitEnd();
         MethodVisitor instPm = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallPowerManagerHooks", "()V", null, null);
         instPm.visitEnd();
+        MethodVisitor instBs = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallBatteryStatsHooks", "()V", null, null);
+        instBs.visitEnd();
         cw.visitEnd();
         Path out = Paths.get(outDir, internalName + ".class");
         Files.createDirectories(out.getParent());
