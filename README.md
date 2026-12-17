@@ -82,6 +82,12 @@ with the debug APK installed via `adb install -r`:
   `toast-shown`/`clipboard-set`/`notification-posted`, and `dumpsys
   notification` shows `pkg=dev.silver.shell id=4200` with title `crDroid GSI
   host bridge` and the guest message text.
+- Extended host command ring ops (same `aospcmd` ELF): `op=4` starts an
+  Android `ToneGenerator` tone (`result=tone-started`), `op=5` triggers a
+  `VibratorManager` one-shot vibration (`result=vibrated`, `VIBRATE`
+  permission), and `op=6` starts an AOSP Settings activity via `Intent`
+  (`result=intent-started:android.settings.SETTINGS`; `dumpsys window`
+  confirmed focus moved to `com.android.settings/.SubSettings`).
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

@@ -9,6 +9,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.content.Intent
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.VibrationEffect
+import android.os.VibratorManager
 import android.graphics.Paint
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -191,6 +196,33 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                         }
                     }
                 }
+                OP_TONE -> {
+                    val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+                    tone.startTone(ToneGenerator.TONE_DTMF_1, 400)
+                    mainHandler.postDelayed({ runCatching { tone.release() } }, 600)
+                    result = "tone-started"
+                }
+                OP_VIBRATE -> {
+                    val vm = ctx.getSystemService(VibratorManager::class.java)
+                    val vib = vm?.defaultVibrator
+                    if (vib != null && vib.hasVibrator()) {
+                        vib.vibrate(
+                            VibrationEffect.createOneShot(
+                                250,
+                                VibrationEffect.DEFAULT_AMPLITUDE,
+                            ),
+                        )
+                        result = "vibrated"
+                    } else {
+                        result = "vibrator-unavailable"
+                    }
+                }
+                OP_INTENT -> {
+                    val action = message.ifBlank { "android.settings.SETTINGS" }
+                    val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(intent)
+                    result = "intent-started:$action"
+                }
                 else -> result = "unsupported-op-$op"
             }
         }.onFailure { result = "error:${it.javaClass.simpleName}:${it.message}" }
@@ -302,6 +334,9 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         const val OP_TOAST = 1
         const val OP_CLIPBOARD = 2
         const val OP_NOTIFY = 3
+        const val OP_TONE = 4
+        const val OP_VIBRATE = 5
+        const val OP_INTENT = 6
         const val CHANNEL_ID = "silver_host_bridge"
     }
 }
