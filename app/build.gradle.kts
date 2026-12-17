@@ -14,16 +14,6 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.2.0"
-        buildConfigField(
-            "String",
-            "FIRMWARE_MANIFEST_URL",
-            "\"http://127.0.0.1:8080/manifest.json\"",
-        )
-        buildConfigField(
-            "String",
-            "GPU_MANIFEST_URL",
-            "\"https://github.com/vvirei333/SilverAPK/releases/latest/download/gpu.json\"",
-        )
     }
 
     buildTypes {
@@ -40,7 +30,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"

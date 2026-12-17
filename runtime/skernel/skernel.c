@@ -3,15 +3,16 @@
  *
  * Loads an unmodified static Silver ELF into a dedicated low-VA region and
  * traps its Silver `svc #0` calls with a seccomp filter keyed on the
- * instruction pointer.  Runtime code and Bionic live in high VA, so their
- * Linux syscalls are allowed by the same filter.  This is the no-VM path for
+ * instruction pointer. Runtime code and Bionic live in high VA, so their
+ * Linux syscalls are allowed by the same filter. This is the no-VM path for
  * running WerewolfOS/Silver userland inside an Android app.
  *
- * Milestone 0 handles the console/lifecycle calls needed by native probes
- * (print, klog, sleep, exit, uptime, platform info, whoami) and reports any
- * unhandled Silver syscall instead of guessing.
+ * Milestone 1: console/lifecycle calls plus a host-backed SFS filesystem
+ * rooted at SKERNEL_ROOT (default ./sfsroot). Guest "/" maps to that root,
+ * with /sfs and /tmp created on startup.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -39,6 +40,7 @@
 
 #define SILVER_PAGE 4096ULL
 #define SILVER_SYSCALL_ERROR (~0ULL)
+#define SILVER_PATH_MAX 192
 
 /* Silver native ABI numbers (os/userspace/src/syscall.rs). */
 #define SYS_SLEEP 1
@@ -50,21 +52,63 @@
 #define SYS_WHOAMI 7
 #define SYS_PRINT_HEX 8
 #define SYS_PRINT_DEC 9
+#define SYS_SPAWN 14
 #define SYS_EXIT 15
 #define SYS_UNREGISTER 16
+#define SYS_TASK_ALIVE 17
 #define SYS_READ 19
 #define SYS_UPTIME 20
 #define SYS_MEMINFO 21
 #define SYS_TASK_LIST 22
+#define SYS_SPAWN_ARGS 23
+#define SYS_ARGS 24
+#define SYS_WAIT 25
+#define SYS_KILL 26
 #define SYS_FS_OPEN 27
+#define SYS_FS_READ 28
+#define SYS_FS_WRITE 29
+#define SYS_FS_CREATE 30
 #define SYS_FS_CLOSE 31
-#define SYS_FS_USAGE 88
+#define SYS_FS_READ_DIR 32
+#define SYS_FS_MKDIR 33
+#define SYS_CHDIR 34
+#define SYS_GETCWD 35
+#define SYS_FS_UNLINK 36
+#define SYS_FS_RMDIR 37
+#define SYS_FS_RENAME 38
+#define SYS_CONSOLE_SET 39
+#define SYS_TASK_RESUME 40
+#define SYS_WAIT_EVENT 41
+#define SYS_CAP_GET_TASK_ID 60
+#define SYS_CAP_GRANT 61
+#define SYS_SPAWN_PATH 70
 #define SYS_MEMINFO_V2 85
 #define SYS_HEALTH 86
+#define SYS_FS_REPLACE 87
+#define SYS_FS_USAGE 88
+#define SYS_SPAWN_LINUX_PATH 98
+#define SYS_CAP_FIND 99
+#define SYS_SPAWN_ARGS_CONSOLE 105
 #define SYS_PLATFORM_INFO 109
 #define SYS_KLOG 110
+#define SYS_SPAWN_LINUX_ARGS 116
+
+struct silver_dir_entry {
+    uint8_t name[256];
+    uint64_t name_len;
+    uint64_t kind;
+};
+
+struct silver_fs_usage {
+    uint64_t inodes;
+    uint64_t data_blocks;
+    uint64_t metadata_blocks;
+    uint64_t blocks;
+};
 
 static uint64_t start_ns;
+static char guest_cwd[SILVER_PATH_MAX];
+static char host_root[1024];
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -88,6 +132,115 @@ static void raw_write_all(int fd, const void *buf, size_t len) {
 static int guest_range_ok(uint64_t addr, uint64_t len) {
     if (addr < 0x40000000ULL || len > 0x10000000ULL) return 0;
     return addr + len > addr && addr + len < 0x80000000ULL;
+}
+
+static int read_guest_cstr(uint64_t ptr, char *out, size_t cap) {
+    if (cap == 0 || ptr < 0x40000000ULL || ptr >= 0x80000000ULL) return -1;
+    for (size_t i = 0; i < cap; i++) {
+        uint64_t addr = ptr + i;
+        if (addr < 0x40000000ULL || addr >= 0x80000000ULL) return -1;
+        char c = *(const char *)(uintptr_t)addr;
+        out[i] = c;
+        if (c == '\0') return (int)i;
+    }
+    return -1;
+}
+
+/* Resolve a guest path against the guest cwd and reject escapes above "/". */
+static int normalize_guest_path(const char *path, char *out, size_t cap) {
+    char combined[SILVER_PATH_MAX * 2 + 4];
+    if (path[0] == '/') {
+        if (snprintf(combined, sizeof(combined), "%s", path) >= (int)sizeof(combined)) return -1;
+    } else {
+        if (snprintf(combined, sizeof(combined), "%s/%s", guest_cwd, path) >=
+            (int)sizeof(combined)) {
+            return -1;
+        }
+    }
+    char *parts[64];
+    size_t lengths[64];
+    int count = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(combined, "/", &save); tok != NULL;
+         tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) continue;
+        if (strcmp(tok, "..") == 0) {
+            if (count > 0) count--;
+            continue;
+        }
+        size_t len = strlen(tok);
+        if (len == 0 || len > 190 || count >= 64) return -1;
+        parts[count] = tok;
+        lengths[count] = len;
+        count++;
+    }
+    if (cap < 2) return -1;
+    size_t used = 0;
+    out[used++] = '/';
+    for (int i = 0; i < count; i++) {
+        if (used + 1 + lengths[i] >= cap) return -1;
+        out[used++] = '/';
+        memcpy(out + used, parts[i], lengths[i]);
+        used += lengths[i];
+    }
+    out[used] = '\0';
+    return (int)used;
+}
+
+static int guest_path_to_host(uint64_t ptr, char *guest_out, char *host_out, size_t host_cap) {
+    char raw[SILVER_PATH_MAX];
+    if (read_guest_cstr(ptr, raw, sizeof(raw)) < 0) return -1;
+    if (normalize_guest_path(raw, guest_out, SILVER_PATH_MAX) < 0) return -1;
+    int n;
+    if (strcmp(guest_out, "/") == 0) {
+        n = snprintf(host_out, host_cap, "%s", host_root);
+    } else {
+        n = snprintf(host_out, host_cap, "%s%s", host_root, guest_out);
+    }
+    if (n < 0 || (size_t)n >= host_cap) return -1;
+    return 0;
+}
+
+static void init_vfs_root(void) {
+    const char *root = getenv("SKERNEL_ROOT");
+    if (root && *root) {
+        snprintf(host_root, sizeof(host_root), "%s", root);
+    } else {
+        snprintf(host_root, sizeof(host_root), "sfsroot");
+    }
+    mkdir(host_root, 0755);
+    char sub[1200];
+    snprintf(sub, sizeof(sub), "%s/sfs", host_root);
+    mkdir(sub, 0755);
+    snprintf(sub, sizeof(sub), "%s/tmp", host_root);
+    mkdir(sub, 0755);
+    snprintf(guest_cwd, sizeof(guest_cwd), "/");
+}
+
+static int fs_usage_walk(const char *host, int depth, struct silver_fs_usage *usage) {
+    if (depth > 32) return -1;
+    struct stat st;
+    if (lstat(host, &st) != 0) return -1;
+    usage->inodes++;
+    usage->data_blocks += (uint64_t)st.st_blocks;
+    usage->metadata_blocks++;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    DIR *dir = opendir(host);
+    if (!dir) return -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char child[2048];
+        if (snprintf(child, sizeof(child), "%s/%s", host, ent->d_name) >=
+            (int)sizeof(child)) {
+            continue;
+        }
+        if (fs_usage_walk(child, depth + 1, usage) != 0) {
+            /* Keep accounting best effort for unreadable descendants. */
+        }
+    }
+    closedir(dir);
+    return 0;
 }
 
 static uint64_t handle_silver_syscall(struct sigcontext *sc) {
@@ -168,7 +321,6 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
     }
     case SYS_HEALTH: {
         if (!guest_range_ok(a0, sizeof(uint64_t) * 14)) return SILVER_SYSCALL_ERROR;
-        long page = sysconf(_SC_PAGESIZE);
         long pages = sysconf(_SC_PHYS_PAGES);
         long avail = sysconf(_SC_AVPHYS_PAGES);
         uint64_t info[14] = {
@@ -178,14 +330,11 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
             1, 0, 0, 0, 0, 0, 0, 0, 0,
             (now_ns() - start_ns) / 10000000ULL,
         };
-        (void)page;
         memcpy((void *)(uintptr_t)a0, info, sizeof(info));
         return 0;
     }
     case SYS_REGISTER:
     case SYS_UNREGISTER:
-        /* Single-process guest runtime: names are not needed until process
-           hosting lands, but report registration success as the shell expects. */
         return 0;
     case SYS_LOOKUP:
         return 0;
@@ -193,10 +342,164 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         return 0;
     case SYS_RECEIVE:
         return ~1ULL; /* SYSCALL_TIMEOUT */
-    case SYS_FS_OPEN:
-    case SYS_FS_CLOSE:
-    case SYS_FS_USAGE:
-        return SILVER_SYSCALL_ERROR;
+    case SYS_FS_OPEN: {
+        if ((a1 & ~3ULL) != 0 || ((a1 & 2ULL) != 0 && (a1 & 1ULL) == 0))
+            return SILVER_SYSCALL_ERROR;
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        struct stat st;
+        if (stat(host, &st) == 0 && S_ISDIR(st.st_mode)) return SILVER_SYSCALL_ERROR;
+        int oflags = (a1 & 1ULL) ? O_RDWR : O_RDONLY;
+        if (a1 & 2ULL) oflags |= O_APPEND;
+        int fd = open(host, oflags | O_CLOEXEC);
+        if (fd < 0) return SILVER_SYSCALL_ERROR;
+        return (uint64_t)fd;
+    }
+    case SYS_FS_CLOSE: {
+        if (a0 < 3 || a0 > 0x7fffffffULL) return SILVER_SYSCALL_ERROR;
+        return close((int)a0) == 0 ? 0 : SILVER_SYSCALL_ERROR;
+    }
+    case SYS_FS_READ: {
+        if (a0 < 3 || a0 > 0x7fffffffULL || a2 > (16ULL << 20)) return SILVER_SYSCALL_ERROR;
+        if (a2 == 0) return 0;
+        if (!guest_range_ok(a1, a2)) return SILVER_SYSCALL_ERROR;
+        ssize_t n = read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
+        return n < 0 ? SILVER_SYSCALL_ERROR : (uint64_t)n;
+    }
+    case SYS_FS_WRITE: {
+        if (a0 < 3 || a0 > 0x7fffffffULL || a2 > (16ULL << 20)) return SILVER_SYSCALL_ERROR;
+        if (a2 == 0) return 0;
+        if (!guest_range_ok(a1, a2)) return SILVER_SYSCALL_ERROR;
+        ssize_t n = write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
+        return n < 0 ? SILVER_SYSCALL_ERROR : (uint64_t)n;
+    }
+    case SYS_FS_CREATE: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        if (strcmp(guest, "/") == 0) return SILVER_SYSCALL_ERROR;
+        int fd = open(host, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) return SILVER_SYSCALL_ERROR;
+        close(fd);
+        return 0;
+    }
+    case SYS_FS_MKDIR: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        return mkdir(host, 0755) == 0 ? 0 : SILVER_SYSCALL_ERROR;
+    }
+    case SYS_FS_UNLINK: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        if (strcmp(guest, "/") == 0) return SILVER_SYSCALL_ERROR;
+        return unlink(host) == 0 ? 0 : SILVER_SYSCALL_ERROR;
+    }
+    case SYS_FS_RMDIR: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        if (strcmp(guest, "/") == 0) return SILVER_SYSCALL_ERROR;
+        return rmdir(host) == 0 ? 0 : SILVER_SYSCALL_ERROR;
+    }
+    case SYS_FS_RENAME:
+    case SYS_FS_REPLACE: {
+        char gsrc[SILVER_PATH_MAX], hsrc[1400];
+        char gdst[SILVER_PATH_MAX], hdst[1400];
+        if (guest_path_to_host(a0, gsrc, hsrc, sizeof(hsrc)) < 0) return SILVER_SYSCALL_ERROR;
+        if (guest_path_to_host(a1, gdst, hdst, sizeof(hdst)) < 0) return SILVER_SYSCALL_ERROR;
+        if (strcmp(gsrc, "/") == 0 || strcmp(gdst, "/") == 0) return SILVER_SYSCALL_ERROR;
+        if (strcmp(gsrc, gdst) == 0) return nr == SYS_FS_REPLACE ? 0 : SILVER_SYSCALL_ERROR;
+        struct stat src_st, dst_st;
+        if (lstat(hsrc, &src_st) != 0) return SILVER_SYSCALL_ERROR;
+        if (lstat(hdst, &dst_st) == 0) {
+            if (nr == SYS_FS_RENAME) return SILVER_SYSCALL_ERROR;
+            if (!S_ISREG(dst_st.st_mode)) return SILVER_SYSCALL_ERROR;
+        }
+        return rename(hsrc, hdst) == 0 ? 0 : SILVER_SYSCALL_ERROR;
+    }
+    case SYS_FS_READ_DIR: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        uint64_t capacity = a2 > 64 ? 64 : a2;
+        if (capacity == 0) return 0;
+        struct stat st;
+        if (stat(host, &st) != 0 || !S_ISDIR(st.st_mode)) return SILVER_SYSCALL_ERROR;
+        DIR *dir = opendir(host);
+        if (!dir) return SILVER_SYSCALL_ERROR;
+        struct silver_dir_entry *entries =
+            calloc((size_t)capacity, sizeof(struct silver_dir_entry));
+        if (!entries) {
+            closedir(dir);
+            return SILVER_SYSCALL_ERROR;
+        }
+        uint64_t count = 0;
+        struct dirent *ent;
+        while (count < capacity && (ent = readdir(dir)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            size_t len = strlen(ent->d_name);
+            if (len > 255) len = 255;
+            struct silver_dir_entry *de = &entries[count];
+            memcpy(de->name, ent->d_name, len);
+            de->name_len = len;
+            if (ent->d_type == DT_DIR) {
+                de->kind = 2;
+            } else if (ent->d_type == DT_REG) {
+                de->kind = 1;
+            } else if (ent->d_type == DT_UNKNOWN) {
+                char child[2048];
+                struct stat cst;
+                if (snprintf(child, sizeof(child), "%s/%s", host, ent->d_name) <
+                        (int)sizeof(child) &&
+                    lstat(child, &cst) == 0 && S_ISDIR(cst.st_mode)) {
+                    de->kind = 2;
+                } else {
+                    de->kind = 1;
+                }
+            } else {
+                de->kind = 1;
+            }
+            count++;
+        }
+        closedir(dir);
+        if (count == 0) {
+            free(entries);
+            return 0;
+        }
+        uint64_t bytes = count * sizeof(struct silver_dir_entry);
+        if (!guest_range_ok(a1, bytes)) {
+            free(entries);
+            return SILVER_SYSCALL_ERROR;
+        }
+        memcpy((void *)(uintptr_t)a1, entries, (size_t)bytes);
+        free(entries);
+        return count;
+    }
+    case SYS_CHDIR: {
+        char raw[SILVER_PATH_MAX], norm[SILVER_PATH_MAX], host[1400];
+        if (read_guest_cstr(a0, raw, sizeof(raw)) < 0) return SILVER_SYSCALL_ERROR;
+        if (normalize_guest_path(raw, norm, sizeof(norm)) < 0) return SILVER_SYSCALL_ERROR;
+        if (snprintf(host, sizeof(host), "%s%s", host_root, norm) >= (int)sizeof(host))
+            return SILVER_SYSCALL_ERROR;
+        struct stat st;
+        if (stat(host, &st) != 0 || !S_ISDIR(st.st_mode)) return SILVER_SYSCALL_ERROR;
+        snprintf(guest_cwd, sizeof(guest_cwd), "%s", norm);
+        return 0;
+    }
+    case SYS_GETCWD: {
+        size_t len = strlen(guest_cwd);
+        if (len > a1 || !guest_range_ok(a0, len)) return SILVER_SYSCALL_ERROR;
+        memcpy((void *)(uintptr_t)a0, guest_cwd, len);
+        return (uint64_t)len;
+    }
+    case SYS_FS_USAGE: {
+        char guest[SILVER_PATH_MAX], host[1400];
+        if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0) return SILVER_SYSCALL_ERROR;
+        if (!guest_range_ok(a1, sizeof(struct silver_fs_usage))) return SILVER_SYSCALL_ERROR;
+        struct silver_fs_usage usage;
+        memset(&usage, 0, sizeof(usage));
+        if (fs_usage_walk(host, 0, &usage) != 0) return SILVER_SYSCALL_ERROR;
+        usage.blocks = usage.data_blocks + usage.metadata_blocks;
+        memcpy((void *)(uintptr_t)a1, &usage, sizeof(usage));
+        return 0;
+    }
     case SYS_PLATFORM_INFO: {
         static const char name[] = "Android host / SilverAPK native";
         uint64_t cap = a1;
@@ -221,8 +524,6 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
                      (unsigned long long)a0, (unsigned long long)a1,
                      (unsigned long long)a2);
     if (n > 0) raw_write_all(2, msg, (size_t)n);
-    /* The guest's loop can retry; returning the documented error avoids
-       inventing success for a missing service. */
     return SILVER_SYSCALL_ERROR;
 }
 
@@ -257,11 +558,11 @@ static int install_guest_trap(void) {
     };
 
     stack_t alt;
-    void *mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+    void *mem = mmap(NULL, 131072, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return -1;
     alt.ss_sp = mem;
-    alt.ss_size = 65536;
+    alt.ss_size = 131072;
     alt.ss_flags = 0;
     if (sigaltstack(&alt, NULL) != 0) return -1;
 
@@ -401,6 +702,7 @@ int main(int argc, char **argv) {
     uint64_t arg = argc > 2 ? strtoull(argv[2], NULL, 0) : 0;
     uint64_t entry = 0, sp = 0;
     start_ns = now_ns();
+    init_vfs_root();
     if (load_guest(argv[1], &entry, &sp) != 0) return 1;
     if (install_guest_trap() != 0) {
         perror("install seccomp trap");

@@ -44,11 +44,14 @@ with the debug APK installed via `adb install -r`:
   register/unregister/lookup (single-process stubs), task-list/receive (stubs),
   and reports unsupported syscalls instead of faking them.
 
-Not yet implemented: multi-process task spawning (`spawn`/`bg`/`wait`),
-IPC/mailbox delivery, SFS/fs syscalls (`ls`, `cat`, `run`, files), network
-services, and bundled `silverd` supervision. The shell runs as a single native
-guest process. The legacy VM/root code files remain in the tree for reference
-but are no longer wired into the UI or manifest.
+Implemented next: host-backed SFS/fs syscalls (open/read/write/create/mkdir/
+unlink/rmdir/rename/replace/chdir/getcwd/read_dir/usage) mapped to the app
+sandbox root, so shell redirection and file commands work. Utility ELFs
+(`ls`, `cat`, `echo`, `say`, `utils`, `sl`) are packaged as assets for the
+upcoming spawn bridge. Not yet implemented: multi-process task spawning
+(`spawn`/`bg`/`wait`), IPC/mailbox delivery, network services, and bundled
+`silverd` supervision. The shell currently runs as a single native guest
+process.
 
 ## Build
 
@@ -107,10 +110,10 @@ VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
 ```
 runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
 app/src/main/assets/silver/silvershell static Silver shell asset
+app/src/main/assets/silver/{ls,cat,echo,say,utils,sl}  test utilities (spawn next)
 app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
 app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
 tools/build-skernel.sh                 rebuilds libskernel.so
-legacy: Firmware.kt, Vm.kt, VmService.kt, Gpu.kt, DeviceProfile.kt
 ```
 
 ## License

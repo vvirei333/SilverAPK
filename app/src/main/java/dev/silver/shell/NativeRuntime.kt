@@ -25,7 +25,7 @@ object NativeRuntime {
     private const val TAG = "SilverAPK"
     private const val ASSET_DIR = "silver"
     private const val SHELL_ASSET = "silvershell"
-    private const val RUNTIME_VERSION = "skernel-0.2"
+    private const val RUNTIME_VERSION = "skernel-0.3"
     private const val MAX_LOG_LINES = 4000
 
     val log = MutableStateFlow<List<String>>(emptyList())
@@ -82,11 +82,19 @@ object NativeRuntime {
         scope.launch {
             try {
                 val (skernel, shell) = prepare(context).getOrThrow()
+                val root = File(context.filesDir, "root").apply { mkdirs() }
+                File(root, "sfs").mkdirs()
+                File(root, "tmp").mkdirs()
+                val readme = File(root, "sfs/readme.txt")
+                if (!readme.isFile) {
+                    readme.writeText("WerewolfOS native Silver shell running in SilverAPK (no VM).\n")
+                }
                 append("native: launching Silver userspace (skernel, no VM)")
                 append("native: ${shell.absolutePath}")
                 val builder = ProcessBuilder(skernel.absolutePath, shell.absolutePath)
                     .directory(context.filesDir)
                     .redirectErrorStream(true)
+                builder.environment()["SKERNEL_ROOT"] = root.absolutePath
                 val started = builder.start()
                 process = started
                 writer = started.outputStream
