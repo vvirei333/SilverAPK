@@ -28,7 +28,7 @@ object NativeRuntime {
     private val PROGRAM_ASSETS = listOf(
         "ls", "cat", "echo", "say", "utils", "sl", "silverd", "scout",
     )
-    private const val RUNTIME_VERSION = "skernel-0.6"
+    private const val RUNTIME_VERSION = "skernel-0.7"
     private const val MAX_LOG_LINES = 4000
 
     val log = MutableStateFlow<List<String>>(emptyList())

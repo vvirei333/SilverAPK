@@ -347,6 +347,19 @@ static int ipc_task_alive(uint64_t pid) {
     return kill((pid_t)pid, 0) == 0;
 }
 
+/* Returns a live task running `program`, if one is already published in the
+   shared table. Used to keep the singleton services (silverd init and the
+   interactive Howl shell) from being spawned twice into the same stdin. */
+static uint64_t ipc_live_program(uint64_t program) {
+    if (!ipc_state || program == 0) return 0;
+    for (int i = 0; i < IPC_MAX_TASKS; i++) {
+        struct ipc_task *task = &ipc_state->tasks[i];
+        if (task->pid == 0 || task->program != program) continue;
+        if (ipc_task_alive(task->pid)) return task->pid;
+    }
+    return 0;
+}
+
 static int ipc_register_name(const char *name) {
     ipc_ensure_self();
     struct ipc_task *task = ipc_find_pid((uint64_t)getpid());
@@ -531,6 +544,13 @@ static uint64_t spawn_image(const char *path, uint64_t program, uint64_t argumen
 
 static uint64_t spawn_program(uint64_t program, uint64_t argument, const char *args,
                               struct sigcontext *sc) {
+    /* The init supervisor and the interactive shell are singletons: a stray
+       `bg silverd` / `spawn howl` must not put a second shell on the app
+       pipe (which would steal bytes from the active command line). */
+    if (program == 1 || program == 3) {
+        uint64_t existing = ipc_live_program(program);
+        if (existing != 0) return existing;
+    }
     const char *name = program_image_name(program);
     if (!name) return SILVER_SYSCALL_ERROR;
     char path[1400];
@@ -550,6 +570,8 @@ static uint64_t wait_child(uint64_t cap) {
     } while (result < 0 && errno == EINTR);
     if (result < 0) return SILVER_SYSCALL_ERROR;
     forget_child(pid);
+    struct ipc_task *task = ipc_find_pid((uint64_t)pid);
+    if (task) memset(task, 0, sizeof(*task));
     if (WIFEXITED(status)) return (uint64_t)WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return (uint64_t)(128 + WTERMSIG(status));
     return SILVER_SYSCALL_ERROR;

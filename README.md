@@ -74,7 +74,10 @@ with the debug APK installed via `adb install -r`:
   `svc` reports `scout running restarts 0` and `howl running restarts 0`;
   `ps` shows `silverd` program 1, `scout` argument = silverd task id, and
   `howl`; `svc restart howl` kills the old shell and `silverd` starts a new
-  one with a new task id while keeping the same app stdin/stdout.
+  one with a new task id while keeping the same app stdin/stdout. Repeated
+  `bg silverd` / `spawn howl` return the existing singleton task instead of
+  starting a second shell on the same pipe, and a reaped child's table slot is
+  cleared so restarts do not consume task-table entries.
   Not yet bundled: `net_driver`, `net_server` (their binaries are absent from
   the app assets; `svc` shows them down with retry backoff). Broadcast and
   host network services are still future work.
