@@ -143,9 +143,12 @@ object NativeRuntime {
                 builder.environment()["SKERNEL_ROOT"] = root.absolutePath
                 builder.environment()["SKERNEL_PROGS"] = programsDir(context).absolutePath
                 val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+                val metrics = context.resources.displayMetrics
                 builder.environment()["SKERNEL_PLATFORM"] =
                     "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
-                    "(${android.os.Build.DEVICE}) / Android ${android.os.Build.VERSION.RELEASE} / $abi"
+                    "(${android.os.Build.DEVICE}) / Android ${android.os.Build.VERSION.RELEASE} " +
+                    "(${android.os.Build.DISPLAY}) / " +
+                    "${metrics.widthPixels}x${metrics.heightPixels} @ ${metrics.densityDpi}dpi / $abi"
                 val started = builder.start()
                 process = started
                 writer = started.outputStream

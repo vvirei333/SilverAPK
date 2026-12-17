@@ -1540,7 +1540,7 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         uint64_t cap = a1;
         if (!guest_range_ok(a0, 1)) return SILVER_SYSCALL_ERROR;
         uint64_t len = strlen(name);
-        if (len > 200) len = 200;
+        if (len > 240) len = 240;
         if (len > cap) len = cap;
         memcpy((void *)(uintptr_t)a0, name, (size_t)len);
         return len;

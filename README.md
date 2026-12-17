@@ -59,8 +59,8 @@ with the debug APK installed via `adb install -r`:
   to temporarily disable/restore the setting for network tests.
 - `skernel` bridges: print/klog/print-dec/print-hex, sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
-  manufacturer/model/device, Android release and ABI passed from the app),
-  memory info (v1/v2), health,
+  manufacturer/model/device, Android release/build id, display resolution and
+  density, ABI passed from the app), memory info (v1/v2), health,
   host-backed SFS/fs syscalls (open/read/write/create/mkdir/unlink/rmdir/
   rename/replace/chdir/getcwd/read_dir/usage) mapped to the app sandbox root,
   fork-based spawn (`spawn`/`spawn_path`/`spawn_args`, wait/kill/console), and
