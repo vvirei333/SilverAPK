@@ -144,21 +144,23 @@ with the debug APK installed via `adb install -r`:
   and loads generated concrete stub
   `silver.stub.ActivityTaskManagerInternalStub` from
   `local_bootstrap_stubs.dex` (`tools/aosp-eval/StubGen.java` +
-  `abstract_methods.py`). JNI stub `libsilver_aosp_stubs.so`
-  (`tools/aosp-eval/silver_aosp_stubs.c`) implements
-  `LightsService.setLight_native` and is loaded from the APK native library
-  dir via the services classloader. Verified in APK guest log
-  `silver-20261217-162013.log`: started 12 real crDroid `SystemService`s
+  `abstract_methods.py`). Starts `SystemServerInitThreadPool` for
+  `UiModeManagerService`. Publishes a fake AIDL
+  `android.hardware.health.IHealth/default` dual proxy and installs a JNI
+  `RegisterNatives` hook for `ServiceManager.waitForServiceNative` (in
+  `libsilver_aosp_stubs.so`, which also implements
+  `LightsService.setLight_native`) so `BatteryService` takes the AIDL health
+  path. Verified in APK guest log `silver-20261217-162652.log`: all 14
+  probed crDroid `SystemService`s pass `startService` with zero failures
   (`LightsService`, `ClipboardService`, `TwilightService`,
   `CachedDeviceStateService`, `SystemConfigService`, `FeatureFlagsService`,
-  `SensorNotificationService`, `DropBoxManagerService`,
-  `BinaryTransparencyService`, `TradeInModeService`,
-  `ThermalManagerService`, `NotificationManagerService`) and published 9
-  local services (`lights`, `clipboard`, `system_config`, `feature_flags`,
-  `dropbox`, `transparency`, `tradeinmode`, `thermalservice`,
-  `notification`). Remaining failures: `UiModeManagerService`
-  (`SystemServerInitThreadPool` shut down) and `BatteryService` (HIDL
-  `IHealth/default` unavailable).
+  `SensorNotificationService`, `UiModeManagerService`,
+  `DropBoxManagerService`, `BinaryTransparencyService`,
+  `TradeInModeService`, `ThermalManagerService`, `BatteryService`,
+  `NotificationManagerService`) and publish local services (`lights`,
+  `clipboard`, `system_config`, `feature_flags`, `uimode`, `dropbox`,
+  `transparency`, `tradeinmode`, `thermalservice`, `battery`,
+  `batteryproperties`, `notification`, plus the fake AIDL health entry).
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

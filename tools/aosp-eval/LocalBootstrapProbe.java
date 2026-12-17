@@ -48,6 +48,42 @@ public class LocalBootstrapProbe {
         return holder;
     }
 
+    static IBinder makeLocalDualProxy(String ifaceName, ClassLoader loader) throws Exception {
+        Class<?> iface = Class.forName(ifaceName, true, loader);
+        final Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface, IBinder.class},
+            (p, m, a) -> {
+                String n = m.getName();
+                if (m.getDeclaringClass() == Object.class) {
+                    if (n.equals("equals")) return p == a[0];
+                    if (n.equals("hashCode")) return System.identityHashCode(p);
+                    if (n.equals("toString")) return "LocalFakeBinder(" + ifaceName + ")@" + Integer.toHexString(System.identityHashCode(p));
+                }
+                if (m.getDeclaringClass().getName().equals("android.os.IBinder")) {
+                    if (n.equals("asBinder")) return p;
+                    if (n.equals("queryLocalInterface")) return ifaceName.equals(a[0]) ? p : null;
+                    if (n.equals("getInterfaceDescriptor")) return ifaceName;
+                    if (n.equals("isBinderAlive") || n.equals("pingBinder")) return Boolean.TRUE;
+                    if (n.equals("transact")) return Boolean.FALSE;
+                    if (n.equals("linkToDeath") || n.equals("dump") || n.equals("dumpAsync") || n.equals("getExtension")) return null;
+                    if (n.equals("unlinkToDeath")) return Boolean.TRUE;
+                    return null;
+                }
+                Class<?> rt = m.getReturnType();
+                if (rt == void.class) return null;
+                if (rt == boolean.class) return false;
+                if (rt == byte.class) return (byte) 0;
+                if (rt == short.class) return (short) 0;
+                if (rt == char.class) return (char) 0;
+                if (rt == int.class) return 0;
+                if (rt == long.class) return 0L;
+                if (rt == float.class) return 0f;
+                if (rt == double.class) return 0d;
+                return null;
+            });
+        System.out.println("LocalBootstrapProbe: local dual proxy for " + ifaceName + " -> " + proxy);
+        return (IBinder) proxy;
+    }
+
     static IBinder wrapInterface(String ifaceName, IBinder hostBinder) throws Exception {
         Class<?> iface = Class.forName(ifaceName);
         Class<?> stub = Class.forName(ifaceName + "$Stub");
@@ -205,6 +241,7 @@ public class LocalBootstrapProbe {
                 return null;
             }
             if (n.equals("isDeclared")) return Boolean.TRUE;
+            if (n.equals("registerForNotifications") || n.equals("unregisterForNotifications")) return null;
             if (n.equals("getService2") || n.equals("checkService2")) {
                 if (localSvcs.containsKey(key)) return localSvcs.get(key);
                 Object svc = m.invoke(hostSm, a);
@@ -271,12 +308,23 @@ public class LocalBootstrapProbe {
         }
         System.out.println("LocalBootstrapProbe: systemContext=" + ctx + " opPkg=" + ctx.getOpPackageName() + " app=" + app);
 
+        IBinder healthBinder = null;
         String dataDir = System.getenv("ANDROID_DATA");
         if (dataDir == null || dataDir.isEmpty()) dataDir = "/data/user/0/dev.silver.shell/files";
         String stubsDex = dataDir + "/local_bootstrap_stubs.dex";
         ClassLoader servicesCl = new dalvik.system.PathClassLoader(
             "/system/framework/services.jar:/system/framework/org.lineageos.platform.jar:" + stubsDex,
             ClassLoader.getSystemClassLoader());
+        try {
+            healthBinder = makeLocalDualProxy("android.hardware.health.IHealth", servicesCl);
+            Method addSvc = sm.getMethod("addService", String.class, IBinder.class);
+            addSvc.setAccessible(true);
+            addSvc.invoke(null, "android.hardware.health.IHealth/default", healthBinder);
+            System.out.println("LocalBootstrapProbe: published local AIDL IHealth/default");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("LocalBootstrapProbe: publish local IHealth FAIL " + c);
+        }
         Class<?> ssm = Class.forName("com.android.server.SystemServiceManager", true, servicesCl);
         Object mgr = ssm.getConstructor(Context.class).newInstance(ctx);
         System.out.println("LocalBootstrapProbe: SystemServiceManager=" + mgr);
@@ -343,6 +391,9 @@ public class LocalBootstrapProbe {
                     if (nativeLib != null) {
                         sc.getMethod("loadLibrary", String.class).invoke(null, nativeLib);
                         System.out.println("LocalBootstrapProbe: loaded native stub library " + nativeLib);
+                        sc.getMethod("nativeSetHealthBinder", IBinder.class).invoke(null, healthBinder);
+                        sc.getMethod("nativeInstallHooks").invoke(null);
+                        System.out.println("LocalBootstrapProbe: installed ServiceManager.waitForServiceNative hook for IHealth");
                     } else {
                         System.out.println("LocalBootstrapProbe: native stub library not found");
                     }
@@ -356,6 +407,14 @@ public class LocalBootstrapProbe {
             }
         }
 
+        try {
+            Class<?> initPool = Class.forName("com.android.server.SystemServerInitThreadPool", true, servicesCl);
+            initPool.getMethod("start").invoke(null);
+            System.out.println("LocalBootstrapProbe: SystemServerInitThreadPool.start OK");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("LocalBootstrapProbe: SystemServerInitThreadPool.start FAIL " + c);
+        }
         String[] names = {
             "com.android.server.lights.LightsService",
             "com.android.server.clipboard.ClipboardService",
@@ -386,6 +445,11 @@ public class LocalBootstrapProbe {
                 int lvl = 0;
                 while (cc != null && lvl < 6) {
                     System.out.println("LocalBootstrapProbe:   cause" + lvl + "=" + cc);
+                    for (Throwable sup : cc.getSuppressed()) {
+                        System.out.println("LocalBootstrapProbe:     suppressed=" + sup);
+                        StackTraceElement[] sst = sup.getStackTrace();
+                        for (int j = 0; j < sst.length && j < 4; j++) System.out.println("LocalBootstrapProbe:       at " + sst[j]);
+                    }
                     StackTraceElement[] st = cc.getStackTrace();
                     for (int i = 0; i < st.length && i < 10; i++) System.out.println("LocalBootstrapProbe:     at " + st[i]);
                     cc = cc.getCause(); lvl++;
