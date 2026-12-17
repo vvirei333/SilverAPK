@@ -145,7 +145,16 @@ object NativeRuntime {
                 }
                 val helloDex = File(context.filesDir, "hello_aosp.dex")
                 val bootDex = File(context.filesDir, "framework_boot.dex")
-                listOf("hello_aosp.dex" to helloDex, "framework_boot.dex" to bootDex).forEach { (name, target) ->
+                val serviceDex = File(context.filesDir, "service_probe.dex")
+                val publishDex = File(context.filesDir, "publish_probe.dex")
+                val localBootDex = File(context.filesDir, "local_bootstrap_probe.dex")
+                listOf(
+                    "hello_aosp.dex" to helloDex,
+                    "framework_boot.dex" to bootDex,
+                    "service_probe.dex" to serviceDex,
+                    "publish_probe.dex" to publishDex,
+                    "local_bootstrap_probe.dex" to localBootDex,
+                ).forEach { (name, target) ->
                     runCatching {
                         if (target.exists()) target.setWritable(true, true)
                         context.assets.open("silver/$name").use { input ->
@@ -180,7 +189,8 @@ object NativeRuntime {
                 val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
                 val metrics = context.resources.displayMetrics
                 builder.environment()["SKERNEL_LINUX_DATA"] = context.filesDir.absolutePath
-                builder.environment()["CLASSPATH"] = helloDex.absolutePath + ":" + bootDex.absolutePath
+                builder.environment()["CLASSPATH"] = listOf(helloDex, bootDex, serviceDex, publishDex, localBootDex)
+                    .joinToString(":") { it.absolutePath }
                 builder.environment()["SKERNEL_PLATFORM"] =
                     "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
                     "(${android.os.Build.DEVICE}) / Android ${android.os.Build.VERSION.RELEASE} " +

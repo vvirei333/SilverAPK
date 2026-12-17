@@ -1,0 +1,299 @@
+import android.content.Context;
+import android.os.Binder;
+import android.os.IBinder;
+import android.os.Looper;
+import java.lang.reflect.*;
+import java.util.HashMap;
+import java.util.Map;
+
+public class LocalBootstrapProbe {
+    static IBinder wrapInterface(String ifaceName, IBinder hostBinder) throws Exception {
+        Class<?> iface = Class.forName(ifaceName);
+        Class<?> stub = Class.forName(ifaceName + "$Stub");
+        final Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, hostBinder);
+        final Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface, IBinder.class},
+            (p, m, a) -> {
+                String n = m.getName();
+                if (m.getDeclaringClass() == Object.class) {
+                    if (n.equals("equals")) return p == a[0];
+                    if (n.equals("hashCode")) return System.identityHashCode(p);
+                    if (n.equals("toString")) return "LocalDualProxy(" + ifaceName + ")@" + Integer.toHexString(System.identityHashCode(p));
+                }
+                if (m.getDeclaringClass().getName().equals("android.os.IBinder")) {
+                    if (n.equals("asBinder")) return p;
+                    if (n.equals("queryLocalInterface")) {
+                        String desc = (String) a[0];
+                        if (ifaceName.equals(desc)) return p;
+                        return null;
+                    }
+                    try {
+                        return m.invoke(hostBinder, a);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+                if (ifaceName.equals("android.app.IActivityManager") &&
+                    (n.equals("getContentProvider") || n.equals("getContentProviderExternal"))) {
+                    return null;
+                }
+                try {
+                    return m.invoke(real, a);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        System.out.println("LocalBootstrapProbe: wrapped host binder as dual IBinder+" + ifaceName + " -> " + proxy);
+        return (IBinder) proxy;
+    }
+
+    static Object stubInternal(Class<?> iface) {
+        return Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (p, m, a) -> {
+            if (m.getDeclaringClass() == Object.class) {
+                if (m.getName().equals("toString")) return "LocalStub(" + iface.getName() + ")";
+                if (m.getName().equals("hashCode")) return System.identityHashCode(p);
+                if (m.getName().equals("equals")) return p == a[0];
+            }
+            Class<?> rt = m.getReturnType();
+            if (rt == void.class) return null;
+            if (rt == boolean.class) return false;
+            if (rt == byte.class) return (byte) 0;
+            if (rt == short.class) return (short) 0;
+            if (rt == char.class) return (char) 0;
+            if (rt == int.class) return 0;
+            if (rt == long.class) return 0L;
+            if (rt == float.class) return 0f;
+            if (rt == double.class) return 0d;
+            if (rt == IBinder.class) return new Binder();
+            if (rt == String.class) return "";
+            return null;
+        });
+    }
+
+    static int patchPackageStrings(Object obj, String pkg, int depth, java.util.Set<Object> seen) {
+        if (obj == null || depth < 0 || obj instanceof String || obj.getClass().isPrimitive()) return 0;
+        if (!seen.add(obj)) return 0;
+        int changed = 0;
+        for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field fld : c.getDeclaredFields()) {
+                if (Modifier.isStatic(fld.getModifiers())) continue;
+                String fn = fld.getName();
+                String low = fn.toLowerCase();
+                try {
+                    fld.setAccessible(true);
+                    Object v = fld.get(obj);
+                    if (v instanceof String) {
+                        if ("android".equals(v) && (low.contains("package") || low.contains("pkg"))) {
+                            fld.set(obj, pkg);
+                            changed++;
+                            System.out.println("LocalBootstrapProbe: patched " + c.getSimpleName() + "." + fn + " android -> " + pkg);
+                        }
+                    } else if (v != null && depth > 0) {
+                        String vc = v.getClass().getName();
+                        if (vc.startsWith("android.") || vc.startsWith("com.android.")) {
+                            if (!(v instanceof android.content.Context) && !(v instanceof ClassLoader)) {
+                                changed += patchPackageStrings(v, pkg, depth - 1, seen);
+                            }
+                        }
+                    }
+                } catch (Throwable t) { }
+            }
+        }
+        return changed;
+    }
+
+    static void patchContextPackage(Object ctx, String pkg) {
+        for (Class<?> c = ctx.getClass(); c != null; c = c.getSuperclass()) {
+            for (Field fld : c.getDeclaredFields()) {
+                String fn = fld.getName();
+                if (fld.getType() == String.class && (fn.equals("mBasePackageName") || fn.equals("mOpPackageName") || fn.equals("mPackageName"))) {
+                    try {
+                        fld.setAccessible(true);
+                        fld.set(ctx, pkg);
+                    } catch (Throwable t) { }
+                }
+            }
+        }
+        patchPackageStrings(ctx, pkg, 3, new java.util.HashSet<>());
+    }
+
+    public static void main(String[] args) throws Exception {
+        Looper.prepareMainLooper();
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        final Map<String, IBinder> local = new HashMap<>();
+        final Map<String, Object> localSvcs = new HashMap<>();
+        Class<?> svcCls = Class.forName("android.os.Service");
+        Class<?> metaCls = Class.forName("android.os.ServiceWithMetadata");
+        Class<?> iface = Class.forName("android.os.IServiceManager");
+        Method getService0 = sm.getMethod("getService", String.class);
+        getService0.setAccessible(true);
+        getService0.invoke(null, "activity");
+        Field f = sm.getDeclaredField("sServiceManager");
+        f.setAccessible(true);
+        final Object hostSm = f.get(null);
+        final String[] dualNames = {"user", "activity"};
+        final String[] dualIfaces = {"android.os.IUserManager", "android.app.IActivityManager"};
+        Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (p, m, a) -> {
+            String n = m.getName();
+            String key = (a != null && a.length > 0 && a[0] instanceof String) ? (String) a[0] : "";
+            if (n.equals("addService")) {
+                IBinder b = (IBinder) a[1];
+                local.put(key, b);
+                Object svc = svcCls.getConstructor().newInstance();
+                Object meta = metaCls.getConstructor().newInstance();
+                metaCls.getField("service").set(meta, b);
+                svcCls.getMethod("setAccessor", IBinder.class).invoke(svc, b);
+                svcCls.getMethod("setServiceWithMetadata", metaCls).invoke(svc, meta);
+                localSvcs.put(key, svc);
+                System.out.println("LocalBootstrapProbe: local ServiceManager.addService(" + key + ") OK");
+                return null;
+            }
+            if (n.equals("isDeclared")) return Boolean.TRUE;
+            if (n.equals("getService2") || n.equals("checkService2")) {
+                if (localSvcs.containsKey(key)) return localSvcs.get(key);
+                Object svc = m.invoke(hostSm, a);
+                if (svc != null) {
+                    for (int i = 0; i < dualNames.length; i++) {
+                        if (key.equals(dualNames[i])) {
+                            Object meta = svcCls.getMethod("getServiceWithMetadata").invoke(svc);
+                            IBinder hostBinder = (IBinder) metaCls.getField("service").get(meta);
+                            if (hostBinder != null) {
+                                IBinder wrapped = wrapInterface(dualIfaces[i], hostBinder);
+                                metaCls.getField("service").set(meta, wrapped);
+                            }
+                        }
+                    }
+                }
+                return svc;
+            }
+            if (n.equals("getService") || n.equals("checkService")) {
+                if (local.containsKey(key)) return local.get(key);
+                Object res = m.invoke(hostSm, a);
+                if (res instanceof IBinder) {
+                    for (int i = 0; i < dualNames.length; i++) {
+                        if (key.equals(dualNames[i])) return wrapInterface(dualIfaces[i], (IBinder) res);
+                    }
+                }
+                return res;
+            }
+            if (n.equals("listServices")) {
+                String[] host = (String[]) m.invoke(hostSm, a);
+                java.util.Set<String> merged = new java.util.TreeSet<>();
+                if (host != null) merged.addAll(java.util.Arrays.asList(host));
+                merged.addAll(local.keySet());
+                return merged.toArray(new String[0]);
+            }
+            return m.invoke(hostSm, a);
+        });
+        f.set(null, proxy);
+        Field cache = sm.getDeclaredField("sCache");
+        cache.setAccessible(true);
+        ((Map<?, ?>) cache.get(null)).clear();
+        System.out.println("LocalBootstrapProbe: injected local IServiceManager proxy");
+
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        Method smth = at.getMethod("systemMain");
+        smth.setAccessible(true);
+        Object thread = smth.invoke(null);
+        Method gc = at.getMethod("getSystemContext");
+        gc.setAccessible(true);
+        Context ctx = (Context) gc.invoke(thread);
+        String appPkg = "dev.silver.shell";
+        patchContextPackage(ctx, appPkg);
+        Object app = at.getMethod("currentApplication").invoke(null);
+        if (app != null) {
+            Object appBase = null;
+            for (Class<?> c = app.getClass(); c != null; c = c.getSuperclass()) {
+                try {
+                    Field bf = c.getDeclaredField("mBase");
+                    bf.setAccessible(true);
+                    appBase = bf.get(app);
+                    break;
+                } catch (NoSuchFieldException e) { }
+            }
+            if (appBase != null) patchContextPackage(appBase, appPkg);
+        }
+        System.out.println("LocalBootstrapProbe: systemContext=" + ctx + " opPkg=" + ctx.getOpPackageName() + " app=" + app);
+
+        ClassLoader servicesCl = new dalvik.system.PathClassLoader(
+            "/system/framework/services.jar:/system/framework/org.lineageos.platform.jar",
+            ClassLoader.getSystemClassLoader());
+        Class<?> ssm = Class.forName("com.android.server.SystemServiceManager", true, servicesCl);
+        Object mgr = ssm.getConstructor(Context.class).newInstance(ctx);
+        System.out.println("LocalBootstrapProbe: SystemServiceManager=" + mgr);
+
+        Class<?> lsCls = Class.forName("com.android.server.LocalServices", true, servicesCl);
+        Method addLocal = lsCls.getMethod("addService", Class.class, Object.class);
+        String[] localNames = {
+            "com.android.server.AlarmManagerInternal",
+            "com.android.server.SoundTriggerInternal",
+            "com.android.server.backup.WearBackupInternal",
+                        "com.android.server.companion.CompanionDeviceManagerServiceInternal",
+            "com.android.server.graphics.fonts.FontManagerInternal",
+                        "com.android.server.om.OverlayManagerInternal",
+            "com.android.server.pdb.PersistentDataBlockManagerInternal",
+            "com.android.server.pm.permission.LegacyPermissionManagerInternal",
+            "com.android.server.pm.permission.PermissionManagerServiceInternal",
+            "com.android.server.pm.verify.domain.DomainVerificationManagerInternal",
+            "com.android.server.policy.WindowWakeUpPolicyInternal",
+            "com.android.server.rollback.RollbackManagerInternal",
+            "com.android.server.security.authenticationpolicy.WatchRangingServiceInternal",
+            "com.android.server.soundtrigger_middleware.ISoundTriggerMiddlewareInternal",
+            "com.android.server.statusbar.StatusBarManagerInternal",
+            "com.android.server.storage.DeviceStorageMonitorInternal",
+            "com.android.server.timedetector.TimeDetectorInternal",
+            "com.android.server.timezonedetector.TimeZoneDetectorInternal",
+            "com.android.server.uri.UriGrantsManagerInternal",
+            "com.android.server.policy.WindowManagerPolicy",
+        };
+        for (String ln : localNames) {
+            try {
+                Class<?> lc = Class.forName(ln, false, servicesCl);
+                if (lc.isInterface()) {
+                    addLocal.invoke(null, lc, stubInternal(lc));
+                    System.out.println("LocalBootstrapProbe: LocalServices stub " + ln);
+                }
+            } catch (Throwable t) {
+                System.out.println("LocalBootstrapProbe: LocalServices stub " + ln + " skipped " + t);
+            }
+        }
+
+        String[] names = {
+            "com.android.server.lights.LightsService",
+            "com.android.server.clipboard.ClipboardService",
+            "com.android.server.twilight.TwilightService",
+            "com.android.server.CachedDeviceStateService",
+            "com.android.server.SystemConfigService",
+            "com.android.server.flags.FeatureFlagsService",
+            "com.android.server.SensorNotificationService",
+            "com.android.server.UiModeManagerService",
+            "com.android.server.DropBoxManagerService",
+            "com.android.server.BinaryTransparencyService",
+            "com.android.server.TradeInModeService",
+            "com.android.server.power.thermal.ThermalManagerService",
+            "com.android.server.BatteryService",
+            "com.android.server.notification.NotificationManagerService"
+        };
+        for (String name : names) {
+            try {
+                Class<?> cls = Class.forName(name, false, servicesCl);
+                Method start = ssm.getMethod("startService", Class.class);
+                start.setAccessible(true);
+                Object res = start.invoke(mgr, cls);
+                System.out.println("LocalBootstrapProbe: startService " + name + " -> " + res);
+            } catch (Throwable t) {
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                System.out.println("LocalBootstrapProbe: startService " + name + " FAIL " + c);
+                Throwable cc = c;
+                int lvl = 0;
+                while (cc != null && lvl < 6) {
+                    System.out.println("LocalBootstrapProbe:   cause" + lvl + "=" + cc);
+                    StackTraceElement[] st = cc.getStackTrace();
+                    for (int i = 0; i < st.length && i < 10; i++) System.out.println("LocalBootstrapProbe:     at " + st[i]);
+                    cc = cc.getCause(); lvl++;
+                }
+            }
+        }
+        System.out.println("LocalBootstrapProbe: local services=" + local.keySet());
+        System.out.println("LocalBootstrapProbe: done");
+    }
+}

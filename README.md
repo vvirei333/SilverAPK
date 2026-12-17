@@ -120,6 +120,36 @@ with the debug APK installed via `adb install -r`:
   `getSystemContext()` succeeded, and
   `com.android.server.SystemServiceManager` instantiated with methods
   `startBootPhase/2`, `startService/1`, `startServiceFromJar/2`.
+- System-service diagnostics in APK guest (`ServiceProbe.dex`,
+  `PublishProbe.dex`): `libandroid_servers` fails to load
+  (`libadb_pairing_server.so` in `/apex/com.android.abdd`-style APEX linker
+  namespace, not visible to the app classloader namespace); direct
+  `ServiceManager.addService` fails `SecurityException: App UIDs cannot add
+  services.`; per-service constructor/start blockers logged for
+  `LightsService`, `PowerManagerService` (`unable to assign nonce handle:
+  system_server/is_power_save_mode`), `BatteryService` (`IHealth service
+  instance default isn't available`), `ClipboardService` (`BinderProxy cannot
+  be cast to IUserManager`), `NotificationManagerService` (calling package
+  mismatch / AMS content-provider lookup).
+- Local framework bootstrap probe in APK guest (`LocalBootstrapProbe.dex`,
+  run with `linuxrun /system/bin/app_process64 /system/bin
+  LocalBootstrapProbe`): injects an in-process `IServiceManager` proxy
+  (local add/get/check + delegate host, `isDeclared` local), wraps host
+  binders as dual `IBinder+IUserManager` / `IBinder+IActivityManager`
+  dynamic proxies (`getContentProvider` returns null), patches
+  `ActivityThread.systemMain()` context and `currentApplication()` package
+  fields to `dev.silver.shell`, and registers interface `LocalServices`
+  stubs. Verified in APK guest log `silver-20261217-161133.log`: started 11
+  real crDroid `SystemService`s (`LightsService`, `ClipboardService`,
+  `TwilightService`, `CachedDeviceStateService`, `SystemConfigService`,
+  `FeatureFlagsService`, `SensorNotificationService`,
+  `DropBoxManagerService`, `BinaryTransparencyService`,
+  `TradeInModeService`, `ThermalManagerService`) and published 8 local
+  services (`lights`, `clipboard`, `system_config`, `feature_flags`,
+  `dropbox`, `transparency`, `tradeinmode`, `thermalservice`). Remaining
+  failures: `UiModeManagerService` (`SystemServerInitThreadPool` shut down),
+  `BatteryService` (HIDL `IHealth/default`), `NotificationManagerService`
+  (abstract `ActivityTaskManagerInternal` LocalServices dependency).
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
