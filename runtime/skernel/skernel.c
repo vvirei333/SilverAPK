@@ -123,6 +123,8 @@ struct ipc_message {
 
 struct ipc_task {
     uint64_t pid;
+    uint64_t program;
+    uint64_t argument;
     char name[IPC_NAME_MAX];
     uint32_t head;
     uint32_t tail;
@@ -303,6 +305,33 @@ static struct ipc_task *ipc_find_pid(uint64_t pid) {
     return NULL;
 }
 
+/* Publishes a task-table slot for a child pid. The parent calls this before
+   releasing the child (and before returning spawn), so task_alive/task_list
+   never observe a fork gap; the child refreshes its own slot on entry. */
+static struct ipc_task *ipc_register_pid(pid_t pid, uint64_t program, uint64_t argument) {
+    if (!ipc_state || pid <= 0) return NULL;
+    struct ipc_task *task = ipc_find_pid((uint64_t)pid);
+    if (!task) {
+        for (int i = 0; i < IPC_MAX_TASKS; i++) {
+            if (ipc_state->tasks[i].pid == 0) {
+                task = &ipc_state->tasks[i];
+                memset(task, 0, sizeof(*task));
+                task->pid = (uint64_t)pid;
+                break;
+            }
+        }
+    }
+    if (task) {
+        task->program = program;
+        task->argument = argument;
+    }
+    return task;
+}
+
+static void ipc_set_self_program(uint64_t program, uint64_t argument) {
+    ipc_register_pid(getpid(), program, argument);
+}
+
 static void ipc_remove_self(void) {
     if (!ipc_state) return;
     pid_t self = getpid();
@@ -410,11 +439,17 @@ static void forget_child(pid_t pid) {
 
 static const char *program_image_name(uint64_t program) {
     switch (program) {
+    case 1: return "silverd";
+    case 2: return "scout";
+    case 3: return "howl";
+    case 4: return "howler";
     case 5: return "ls";
     case 6: return "cat";
     case 7: return "echo";
     case 8: return "say";
     case 9: return "sl";
+    case 12: return "net_driver";
+    case 13: return "net_server";
     case 19: return "utils";
     default: return NULL;
     }
@@ -423,17 +458,27 @@ static const char *program_image_name(uint64_t program) {
 /* Forks a normal child process, replaces its low-VA guest image with the
    selected static Silver ELF, and resumes that ELF through the inherited
    SIGSYS return path. The parent keeps the shell state. */
-static uint64_t spawn_image(const char *path, uint64_t argument, const char *args,
-                            struct sigcontext *sc) {
+static uint64_t spawn_image(const char *path, uint64_t program, uint64_t argument,
+                            const char *args, struct sigcontext *sc) {
     if (access(path, R_OK) != 0) return SILVER_SYSCALL_ERROR;
     if (strlen(args) >= sizeof(guest_args)) return SILVER_SYSCALL_ERROR;
 
+    int syncfd[2];
+    if (pipe(syncfd) != 0) return SILVER_SYSCALL_ERROR;
     pid_t pid = fork();
-    if (pid < 0) return SILVER_SYSCALL_ERROR;
+    if (pid < 0) {
+        close(syncfd[0]);
+        close(syncfd[1]);
+        return SILVER_SYSCALL_ERROR;
+    }
     if (pid == 0) {
+        close(syncfd[1]);
+        char ready = 0;
+        while (read(syncfd[0], &ready, 1) < 0 && errno == EINTR) {}
+        close(syncfd[0]);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() == 1) _exit(127);
-        ipc_ensure_self();
+        ipc_set_self_program(program, argument);
         uint64_t old_lo = guest_map_lo;
         uint64_t old_hi = guest_map_hi;
         if (old_hi > old_lo) {
@@ -448,11 +493,17 @@ static uint64_t spawn_image(const char *path, uint64_t argument, const char *arg
         sc->pc = entry;
         return argument;
     }
+    close(syncfd[0]);
     if (!remember_child(pid)) {
+        close(syncfd[1]);
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
         return SILVER_SYSCALL_ERROR;
     }
+    ipc_register_pid(pid, program, argument);
+    char go = 1;
+    while (write(syncfd[1], &go, 1) < 0 && errno == EINTR) {}
+    close(syncfd[1]);
     return (uint64_t)pid;
 }
 
@@ -463,7 +514,7 @@ static uint64_t spawn_program(uint64_t program, uint64_t argument, const char *a
     char path[1400];
     if (snprintf(path, sizeof(path), "%s/%s", progs_dir, name) >= (int)sizeof(path))
         return SILVER_SYSCALL_ERROR;
-    return spawn_image(path, argument, args, sc);
+    return spawn_image(path, program, argument, args, sc);
 }
 
 static uint64_t wait_child(uint64_t cap) {
@@ -610,8 +661,8 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
                 if (task->pid == 0 || !ipc_task_alive(task->pid)) continue;
                 info[count * 4 + 0] = task->pid;
                 info[count * 4 + 1] = 1; /* live */
-                info[count * 4 + 2] = 0;
-                info[count * 4 + 3] = 0;
+                info[count * 4 + 2] = task->program;
+                info[count * 4 + 3] = task->argument;
                 count++;
             }
         }
@@ -625,7 +676,7 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         char guest[SILVER_PATH_MAX], host[1400];
         if (guest_path_to_host(a0, guest, host, sizeof(host)) < 0)
             return SILVER_SYSCALL_ERROR;
-        return spawn_image(host, 0, "", sc);
+        return spawn_image(host, 0, 0, "", sc);
     }
     case SYS_SPAWN:
         return spawn_program(a0, a1, "", sc);
@@ -649,7 +700,13 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
     case SYS_WAIT_EVENT:
         return wait_child(a0);
     case SYS_CAP_GET_TASK_ID:
+        /* In the native host a capability id is the child pid, which is also
+           the task id clients use for IPC and task_alive. */
         return a0;
+    case SYS_CAP_GRANT:
+        /* The app sandbox has no kernel capability table to split; silverd
+           still calls the protocol step, so accept it. */
+        return 0;
     case SYS_CONSOLE_SET:
         return 0;
     case SYS_TASK_ALIVE:

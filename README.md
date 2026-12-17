@@ -60,8 +60,18 @@ with the debug APK installed via `adb install -r`:
   `lookup`, `send`/`receive` mailbox with sender identity and timeout ticks,
   and `task_list`/`task_alive`; verified in the APK with an ELF probe
   (`IPC OK!`: register, lookup self + parent `howl`, send and receive a
-  message). Not yet implemented: broadcast, network services, and bundled
-  `silverd` supervision.
+  message).
+- Service supervision (`skernel-0.5`): `silverd` and `scout` are packaged as
+  Silver assets, `SYS_SPAWN` maps program ids (1 `silverd`, 2 `scout`, ...)
+  and publishes program id/argument in the shared task table before releasing
+  the child. Verified on device with direct bridge harness and the APK:
+  `bg silverd` boots the supervisor, spawns `scout`, `SCOUT READY` handshake
+  succeeds, `svc` reports `scout running restarts 0`, `ps` shows
+  `silverd` program 1 and `scout` argument = silverd task id, and
+  `svc restart scout` kills/reaps the old scout and starts a new one.
+  Not yet bundled: `net_driver`, `net_server`, `howl`, `howler` (their
+  binaries are absent from the app assets; `svc` shows them down with retry
+  backoff). Broadcast and network services are still future work.
 
 ## Build
 
@@ -120,7 +130,7 @@ VM/hypervisor device is opened. The guest runs in the app's ordinary sandbox;
 ```
 runtime/skernel/skernel.c              native low-VA ELF loader + SIGSYS bridge
 app/src/main/assets/silver/silvershell static Silver shell asset
-app/src/main/assets/silver/{ls,cat,echo,say,utils,sl}  spawned utility ELFs
+app/src/main/assets/silver/{ls,cat,echo,say,utils,sl,silverd,scout}  spawned ELFs
 app/src/main/jniLibs/arm64-v8a/        packaged libskernel.so
 app/src/main/java/dev/silver/shell/    NativeRuntime + Compose UI
 tools/build-skernel.sh                 rebuilds libskernel.so
