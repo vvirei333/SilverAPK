@@ -7,6 +7,47 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class LocalBootstrapProbe {
+    static Object makeFakeContentProviderHolder(String providerName) throws Exception {
+        final Binder binder = new Binder();
+        Class<?> icpCls = Class.forName("android.content.IContentProvider");
+        Object fakeProvider = Proxy.newProxyInstance(icpCls.getClassLoader(), new Class<?>[]{icpCls}, (p, m, a) -> {
+            String n = m.getName();
+            if (m.getDeclaringClass() == Object.class) {
+                if (n.equals("toString")) return "LocalFakeContentProvider";
+                if (n.equals("hashCode")) return System.identityHashCode(p);
+                if (n.equals("equals")) return p == a[0];
+            }
+            if (n.equals("asBinder")) return binder;
+            Class<?> rt = m.getReturnType();
+            if (rt == void.class) return null;
+            if (rt == boolean.class) return false;
+            if (rt == byte.class) return (byte) 0;
+            if (rt == short.class) return (short) 0;
+            if (rt == char.class) return (char) 0;
+            if (rt == int.class) return 0;
+            if (rt == long.class) return 0L;
+            if (rt == float.class) return 0f;
+            if (rt == double.class) return 0d;
+            return null;
+        });
+        Class<?> piCls = Class.forName("android.content.pm.ProviderInfo");
+        Object pi = piCls.getConstructor().newInstance();
+        piCls.getField("authority").set(pi, providerName);
+        piCls.getField("name").set(pi, "silver.local.FakeProvider");
+        piCls.getField("packageName").set(pi, "dev.silver.shell");
+        Class<?> aiCls = Class.forName("android.content.pm.ApplicationInfo");
+        Object ai = aiCls.getConstructor().newInstance();
+        aiCls.getField("packageName").set(ai, "dev.silver.shell");
+        aiCls.getField("uid").setInt(ai, android.os.Process.myUid());
+        piCls.getField("applicationInfo").set(pi, ai);
+        Class<?> holderCls = Class.forName("android.app.ContentProviderHolder");
+        Object holder = holderCls.getConstructor(piCls).newInstance(pi);
+        holderCls.getField("provider").set(holder, fakeProvider);
+        try { holderCls.getField("noReleaseNeeded").setBoolean(holder, true); } catch (Throwable t) { }
+        try { holderCls.getField("mLocal").setBoolean(holder, false); } catch (Throwable t) { }
+        return holder;
+    }
+
     static IBinder wrapInterface(String ifaceName, IBinder hostBinder) throws Exception {
         Class<?> iface = Class.forName(ifaceName);
         Class<?> stub = Class.forName(ifaceName + "$Stub");
@@ -32,9 +73,25 @@ public class LocalBootstrapProbe {
                         throw e.getCause();
                     }
                 }
-                if (ifaceName.equals("android.app.IActivityManager") &&
-                    (n.equals("getContentProvider") || n.equals("getContentProviderExternal"))) {
-                    return null;
+                if (ifaceName.equals("android.app.IActivityManager")) {
+                    if (n.equals("getContentProvider")) {
+                        String providerName = (a != null && a.length > 2 && a[2] instanceof String) ? (String) a[2] : "unknown";
+                        try {
+                            Object holder = makeFakeContentProviderHolder(providerName);
+                            System.out.println("LocalBootstrapProbe: getContentProvider(" + providerName + ") -> local fake holder");
+                            return holder;
+                        } catch (Throwable t) {
+                            System.out.println("LocalBootstrapProbe: getContentProvider(" + providerName + ") fake FAIL " + t);
+                            return null;
+                        }
+                    }
+                    if (n.equals("getContentProviderExternal")) return null;
+                    if (n.equals("getCurrentUserId")) return 0;
+                    if (n.equals("getCurrentUser")) return null;
+                }
+                if (ifaceName.equals("android.content.IContentService")) {
+                    if (n.equals("registerContentObserver") || n.equals("unregisterContentObserver")
+                        || n.equals("notifyChange")) return null;
                 }
                 try {
                     return m.invoke(real, a);
@@ -130,8 +187,8 @@ public class LocalBootstrapProbe {
         Field f = sm.getDeclaredField("sServiceManager");
         f.setAccessible(true);
         final Object hostSm = f.get(null);
-        final String[] dualNames = {"user", "activity"};
-        final String[] dualIfaces = {"android.os.IUserManager", "android.app.IActivityManager"};
+        final String[] dualNames = {"user", "activity", "content"};
+        final String[] dualIfaces = {"android.os.IUserManager", "android.app.IActivityManager", "android.content.IContentService"};
         Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (p, m, a) -> {
             String n = m.getName();
             String key = (a != null && a.length > 0 && a[0] instanceof String) ? (String) a[0] : "";
@@ -214,8 +271,11 @@ public class LocalBootstrapProbe {
         }
         System.out.println("LocalBootstrapProbe: systemContext=" + ctx + " opPkg=" + ctx.getOpPackageName() + " app=" + app);
 
+        String dataDir = System.getenv("ANDROID_DATA");
+        if (dataDir == null || dataDir.isEmpty()) dataDir = "/data/user/0/dev.silver.shell/files";
+        String stubsDex = dataDir + "/local_bootstrap_stubs.dex";
         ClassLoader servicesCl = new dalvik.system.PathClassLoader(
-            "/system/framework/services.jar:/system/framework/org.lineageos.platform.jar",
+            "/system/framework/services.jar:/system/framework/org.lineageos.platform.jar:" + stubsDex,
             ClassLoader.getSystemClassLoader());
         Class<?> ssm = Class.forName("com.android.server.SystemServiceManager", true, servicesCl);
         Object mgr = ssm.getConstructor(Context.class).newInstance(ctx);
@@ -254,6 +314,45 @@ public class LocalBootstrapProbe {
                 }
             } catch (Throwable t) {
                 System.out.println("LocalBootstrapProbe: LocalServices stub " + ln + " skipped " + t);
+            }
+        }
+        String[][] concreteStubs = {
+            {"com.android.server.wm.ActivityTaskManagerInternal", "silver.stub.ActivityTaskManagerInternalStub"},
+        };
+        for (String[] cs : concreteStubs) {
+            try {
+                Class<?> lc = Class.forName(cs[0], true, servicesCl);
+                Class<?> sc = Class.forName(cs[1], true, servicesCl);
+                Object stubObj = sc.getDeclaredConstructor().newInstance();
+                addLocal.invoke(null, lc, stubObj);
+                System.out.println("LocalBootstrapProbe: LocalServices concrete stub " + cs[0] + " -> " + sc.getName());
+                try {
+                    String nativeLib = null;
+                    try {
+                        String libDir = ctx.getPackageManager().getApplicationInfo("dev.silver.shell", 0).nativeLibraryDir;
+                        java.io.File f0 = new java.io.File(libDir, "libsilver_aosp_stubs.so");
+                        if (f0.isFile()) nativeLib = f0.getAbsolutePath();
+                        System.out.println("LocalBootstrapProbe: nativeLibraryDir=" + libDir + " candidate=" + f0 + " exists=" + f0.isFile());
+                    } catch (Throwable t) {
+                        System.out.println("LocalBootstrapProbe: nativeLibraryDir lookup FAIL " + t);
+                    }
+                    if (nativeLib == null) {
+                        java.io.File f1 = new java.io.File(dataDir, "libsilver_aosp_stubs.so");
+                        if (f1.isFile()) nativeLib = f1.getAbsolutePath();
+                    }
+                    if (nativeLib != null) {
+                        sc.getMethod("loadLibrary", String.class).invoke(null, nativeLib);
+                        System.out.println("LocalBootstrapProbe: loaded native stub library " + nativeLib);
+                    } else {
+                        System.out.println("LocalBootstrapProbe: native stub library not found");
+                    }
+                } catch (Throwable t) {
+                    Throwable c = t.getCause() != null ? t.getCause() : t;
+                    System.out.println("LocalBootstrapProbe: native stub library FAIL " + c);
+                }
+            } catch (Throwable t) {
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                System.out.println("LocalBootstrapProbe: LocalServices concrete stub " + cs[0] + " FAIL " + c);
             }
         }
 
@@ -295,5 +394,7 @@ public class LocalBootstrapProbe {
         }
         System.out.println("LocalBootstrapProbe: local services=" + local.keySet());
         System.out.println("LocalBootstrapProbe: done");
+        System.out.flush();
+        System.exit(0);
     }
 }

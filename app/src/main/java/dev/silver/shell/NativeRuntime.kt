@@ -148,12 +148,14 @@ object NativeRuntime {
                 val serviceDex = File(context.filesDir, "service_probe.dex")
                 val publishDex = File(context.filesDir, "publish_probe.dex")
                 val localBootDex = File(context.filesDir, "local_bootstrap_probe.dex")
+                val localStubsDex = File(context.filesDir, "local_bootstrap_stubs.dex")
                 listOf(
                     "hello_aosp.dex" to helloDex,
                     "framework_boot.dex" to bootDex,
                     "service_probe.dex" to serviceDex,
                     "publish_probe.dex" to publishDex,
                     "local_bootstrap_probe.dex" to localBootDex,
+                    "local_bootstrap_stubs.dex" to localStubsDex,
                 ).forEach { (name, target) ->
                     runCatching {
                         if (target.exists()) target.setWritable(true, true)

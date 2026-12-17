@@ -135,21 +135,30 @@ with the debug APK installed via `adb install -r`:
   run with `linuxrun /system/bin/app_process64 /system/bin
   LocalBootstrapProbe`): injects an in-process `IServiceManager` proxy
   (local add/get/check + delegate host, `isDeclared` local), wraps host
-  binders as dual `IBinder+IUserManager` / `IBinder+IActivityManager`
-  dynamic proxies (`getContentProvider` returns null), patches
+  binders as dual `IBinder+IUserManager` / `IBinder+IActivityManager` /
+  `IBinder+IContentService` dynamic proxies (local fake
+  `ContentProviderHolder` for `getContentProvider`, no-op content
+  observers, `getCurrentUserId()=0`), patches
   `ActivityThread.systemMain()` context and `currentApplication()` package
-  fields to `dev.silver.shell`, and registers interface `LocalServices`
-  stubs. Verified in APK guest log `silver-20261217-161133.log`: started 11
-  real crDroid `SystemService`s (`LightsService`, `ClipboardService`,
-  `TwilightService`, `CachedDeviceStateService`, `SystemConfigService`,
-  `FeatureFlagsService`, `SensorNotificationService`,
-  `DropBoxManagerService`, `BinaryTransparencyService`,
-  `TradeInModeService`, `ThermalManagerService`) and published 8 local
-  services (`lights`, `clipboard`, `system_config`, `feature_flags`,
-  `dropbox`, `transparency`, `tradeinmode`, `thermalservice`). Remaining
-  failures: `UiModeManagerService` (`SystemServerInitThreadPool` shut down),
-  `BatteryService` (HIDL `IHealth/default`), `NotificationManagerService`
-  (abstract `ActivityTaskManagerInternal` LocalServices dependency).
+  fields to `dev.silver.shell`, registers interface `LocalServices` stubs,
+  and loads generated concrete stub
+  `silver.stub.ActivityTaskManagerInternalStub` from
+  `local_bootstrap_stubs.dex` (`tools/aosp-eval/StubGen.java` +
+  `abstract_methods.py`). JNI stub `libsilver_aosp_stubs.so`
+  (`tools/aosp-eval/silver_aosp_stubs.c`) implements
+  `LightsService.setLight_native` and is loaded from the APK native library
+  dir via the services classloader. Verified in APK guest log
+  `silver-20261217-162013.log`: started 12 real crDroid `SystemService`s
+  (`LightsService`, `ClipboardService`, `TwilightService`,
+  `CachedDeviceStateService`, `SystemConfigService`, `FeatureFlagsService`,
+  `SensorNotificationService`, `DropBoxManagerService`,
+  `BinaryTransparencyService`, `TradeInModeService`,
+  `ThermalManagerService`, `NotificationManagerService`) and published 9
+  local services (`lights`, `clipboard`, `system_config`, `feature_flags`,
+  `dropbox`, `transparency`, `tradeinmode`, `thermalservice`,
+  `notification`). Remaining failures: `UiModeManagerService`
+  (`SystemServerInitThreadPool` shut down) and `BatteryService` (HIDL
+  `IHealth/default` unavailable).
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
