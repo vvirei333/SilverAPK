@@ -109,6 +109,7 @@
 #define SYS_UART_INFO 111
 #define SYS_SPAWN_LINUX_ARGS 116
 #define SYS_DRIVER_BOUND 104
+#define SYS_HOST_DISPLAY_MAP 130
 
 struct silver_dir_entry {
     uint8_t name[256];
@@ -1255,6 +1256,33 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         if (!guest_range_ok(a0, bytes)) return IPC_SYSCALL_ERROR;
         memcpy((void *)(uintptr_t)a0, info, (size_t)bytes);
         return count;
+    }
+    case SYS_HOST_DISPLAY_MAP: {
+        /* Map the APK host's shared display+input device into a fixed low
+           guest-visible VA. The file lives in the app sandbox at
+           $SKERNEL_ROOT/dev/display; Android's SurfaceView maps the same
+           pages, so frames and touch events cross without filesystem I/O. */
+        static uint64_t mapped = 0;
+        if (mapped) return mapped;
+        const char *root = getenv("SKERNEL_ROOT");
+        if (!root || !root[0]) return SILVER_SYSCALL_ERROR;
+        char path[1400];
+        if (snprintf(path, sizeof(path), "%s/dev/display", root) >= (int)sizeof(path))
+            return SILVER_SYSCALL_ERROR;
+        int fd = open(path, O_RDWR);
+        if (fd < 0) return SILVER_SYSCALL_ERROR;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size < 0x81000) {
+            close(fd);
+            return SILVER_SYSCALL_ERROR;
+        }
+        void *va = mmap((void *)(uintptr_t)0x70000000ULL, 0x100000,
+                        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE,
+                        fd, 0);
+        close(fd);
+        if (va == MAP_FAILED) return SILVER_SYSCALL_ERROR;
+        mapped = (uint64_t)(uintptr_t)va;
+        return mapped;
     }
     case SYS_SPAWN_PATH: {
         char guest[SILVER_PATH_MAX], host[1400];

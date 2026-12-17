@@ -133,9 +133,22 @@ object NativeRuntime {
                     readme.writeText("WerewolfOS native Silver shell running in SilverAPK (no VM).\n")
                 }
                 File(root, "sfs/aosp-host.txt").writeText(hostAospSnapshot(context))
-                File(root, "sfs/input-events.txt").writeText(
-                    "# Android host touch events from the APK Surface (host -> APK -> /sfs)\n",
-                )
+                runCatching {
+                    val probe = File(root, "sfs/fbprobe")
+                    context.assets.open("silver/fbprobe").use { input ->
+                        probe.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    probe.setReadable(true, true)
+                }
+                val display = File(root, "dev/display")
+                display.parentFile?.mkdirs()
+                java.io.RandomAccessFile(display, "rw").use { raf ->
+                    if (raf.length() != 0x100000L) raf.setLength(0x100000L)
+                    raf.seek(0)
+                    raf.write(ByteArray(32))
+                    raf.seek(0x80000L)
+                    raf.write(ByteArray(16))
+                }
                 LogWriter.header(session, "root", root.absolutePath)
                 LogWriter.header(session, "init", init.absolutePath)
                 append("log: Download/WerewolfOS is the export target; session ${session.name}")

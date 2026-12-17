@@ -61,15 +61,19 @@ with the debug APK installed via `adb install -r`:
   (Android build/display/CPU/memory/battery/network/home activity) from the
   phone's AOSP host into the guest filesystem; verified on Realme with
   `cat /sfs/aosp-host.txt`.
-- Host Surface + touch bridge (`HostSurfaceView.kt`): a SurfaceView renders a
-  fallback test pattern, maps a guest text framebuffer from `/sfs/fb.txt`
-  (`W H` + `W*H` RRGGBB colors) onto the Android Surface, and appends touch
-  events from the Surface to `/sfs/input-events.txt` for the guest to read
-  with normal filesystem syscalls (status in `/sfs/host-surface.txt`).
-  Verified on Realme: Surface running at `1144x450`, `input tap`/`swipe`
-  recorded as `down/move/up` lines with local coordinates and pressure read
-  back by `cat /sfs/input-events.txt`.
-- `skernel` bridges: print/klog/print-dec/print-hex, sleep, uptime,
+- Host Surface + touch **shared-memory device** (`HostSurfaceView.kt` +
+  Silver syscall `130` `SYS_HOST_DISPLAY_MAP`): the app maps the 1 MiB
+  `filesDir/root/dev/display` device and `libskernel.so` maps the same pages
+  into the guest at `0x70000000`. Guest -> APK frames are ARGB8888 pixels in
+  the mapped window (`16x9` etc.); APK -> guest touches are a mapped 256-entry
+  input ring. No `/sfs` polling for frames or input (diagnostic status still
+  in `/sfs/host-surface.txt`). The bundled Silver ELF `fbprobe`
+  (`run /sfs/fbprobe`) exercises both directions; verified on Realme:
+  `fbprobe: mapped shared display device`, `drew 16x9 color bars`,
+  `input type=0/1/2 x=... y=... pressure=...`, `done frames=50
+  inputEvents=103`; Surface showed the guest palette and
+  `state=running size=1144x450 frame=467 dev=mapped guest=16x9 seq=51`.
+- `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and
   density, ABI passed from the app), memory info (v1/v2), health,
