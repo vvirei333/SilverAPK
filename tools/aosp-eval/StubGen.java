@@ -54,6 +54,8 @@ public class StubGen {
         setB.visitEnd();
         MethodVisitor setA = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeSetApexBinder", "(Landroid/os/IBinder;)V", null, null);
         setA.visitEnd();
+        MethodVisitor setV = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeSetVoldBinder", "(Landroid/os/IBinder;)V", null, null);
+        setV.visitEnd();
         MethodVisitor inst = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallHooks", "()V", null, null);
         inst.visitEnd();
         MethodVisitor instSp = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallSystemPropertiesHook", "()V", null, null);
@@ -64,6 +66,8 @@ public class StubGen {
         instPm.visitEnd();
         MethodVisitor instBs = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallBatteryStatsHooks", "()V", null, null);
         instBs.visitEnd();
+        MethodVisitor instBinder = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE, "nativeInstallBinderHooks", "()V", null, null);
+        instBinder.visitEnd();
         cw.visitEnd();
         Path out = Paths.get(outDir, internalName + ".class");
         Files.createDirectories(out.getParent());

@@ -163,32 +163,37 @@ with the debug APK installed via `adb install -r`:
   `batteryproperties`, `notification`, plus the fake AIDL health entry).
 - Real `SystemServer` bootstrap attempt in the APK sandbox
   (`tools/aosp-eval/SystemServerProbe.java`, run via `app_process64` as app
-  UID under `run-as`): preloads 11 APEX/Bionic libraries copied to
-  `jniLibs` (`libdl_android`, `libnativehelper`, `libstatssocket`,
-  `libstatspull`, `libadb_pairing_auth/connection/server`, `libicuuc`,
-  `libicui18n`, `libicu`, `libandroidicu`) from `nativeLibraryDir`, then
-  `System.load("/system/lib64/libandroid_servers.so")` succeeds. CLASSPATH
-  includes `services.jar`, staged `services_classes2.dex`/`classes3.dex`,
-  `service-art.jar`, `service-crashrecovery.jar` (contains
-  `PackageWatchdog`) and `org.lineageos.platform.jar`. JNI `RegisterNatives`
-  hooks cover `SystemProperties.native_set`,
-  `SystemServer.startMemtrackProxyService`/`startIncrementalService`/
-  `setIncrementalServiceSystemReady`, all 7 `PowerManagerService` natives and
-  `BatteryStatsService.nativeWaitWakeup` (returns `-1`, stops the
-  `BatteryStats_wakeupReason` thread before native `getSuspendControl`) /
-  `getRailEnergyPowerStats`; local `IServiceManager` + fake `apexservice` are
-  installed. Real `com.android.server.SystemServer.main` enters
-  `startBootstrapServices` and publishes local services
-  `system_server_dumper`, `protolog_configuration`, `platform_compat`,
-  `platform_compat_native`, `file_integrity`, `device_identifiers`,
-  `feature_flags`, `uri_grants`, `powerstats`, `activity_task`,
-  `batterystats`, `appops`, `dataloader_manager`, `power`, `thermalservice`,
-  `recovery`, `lights`, `display`, then reaches boot phase 100. It fails in
-  `DisplayManagerService.onBootPhase(100)`:
-  `Timeout waiting for default display to be initialized. DefaultDisplay=null,
-  mVirtualDisplayAdapter=...` because no real display/SurfaceFlinger display
-  adapter is available in the app process. No `zygote64`, SystemUI, Launcher
-  or first frame yet.
+  UID under `run-as`): loads the APEX/Bionic helper libraries from
+  `jniLibs`, loads `/system/lib64/libandroid_servers.so`, and adds the staged
+  `services.jar` dexes plus `service-configinfrastructure`,
+  `service-art`, `service-crashrecovery`, `service-permission` and
+  `org.lineageos.platform.jar` to CLASSPATH. JNI `RegisterNatives` hooks cover
+  `SystemProperties.native_set`, `SystemServer.startMemtrackProxyService`/
+  `startIncrementalService`/`setIncrementalServiceSystemReady`/
+  `startISensorManagerService`, all 7 `PowerManagerService` natives,
+  `BatteryStatsService.nativeWaitWakeup` (returns `-1`) /
+  `getRailEnergyPowerStats`, `MessageQueue`/`InputManager` registration and
+  all 105 `NativeInputManagerService$NativeImpl` methods. The probe installs
+  an in-process `IServiceManager` proxy with fake local services
+  (`apexservice`, `idmap`, `IHealth/default`, `network_management`,
+  `jobscheduler`, `vold`, `netd`, `dnsresolver`), fake `IApexService` (36
+  active APEX packages), fake `LogicalDisplay`/`DisplayInfo`, non-fatal
+  `Log.wtf`, and pre-creates APEX service classloaders. Real
+  `com.android.server.SystemServer.main` now completes
+  `startBootstrapServices`, `startCoreServices`, boot phase 100 and phase 200,
+  and starts services through `PackageManagerService`,
+  `WindowManagerService`, `BluetoothService`, `InputManagerService`,
+  `NetworkManagementService`, `WifiService`, `WifiScanningService`,
+  `WifiP2pService` and `PacProxyService`, reaching
+  `ConnectivityServiceInitializer`. Current blocker:
+  `ConnectivityService.getDnsResolver` NPEs because
+  `ConnectivityFrameworkInitializer.registerServiceWrappers()` cannot be
+  called after `SystemServiceRegistry` class initialization in this sandbox.
+  Known non-fatal issues still present: `DisplayManagerService.displayReady`
+  NPE on the fake `LogicalDisplay`'s missing `DisplayDevice`, and
+  `AccessibilityManagerService` SecurityException from `getActiveSubscriptionInfo`.
+  No `zygote64`, real `system_server` completion, SystemUI/Launcher or first
+  frame yet; the probe still runs via `run-as`/`app_process64`, not `linuxrun`.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

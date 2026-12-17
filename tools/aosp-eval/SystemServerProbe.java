@@ -4,6 +4,174 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class SystemServerProbe {
+    static void resetServiceSingleton(String clsName, String fieldName) {
+        try {
+            Class<?> c = Class.forName(clsName);
+            java.lang.reflect.Field f = c.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            Object singleton = f.get(null);
+            if (singleton != null) {
+                Class<?> sc = Class.forName("android.util.Singleton");
+                java.lang.reflect.Field inst = sc.getDeclaredField("mInstance");
+                inst.setAccessible(true);
+                inst.set(singleton, null);
+                System.out.println("SystemServerProbe: reset " + clsName + "." + fieldName);
+            }
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: reset " + clsName + "." + fieldName + " FAIL " + t);
+        }
+    }
+    static void clearStaticField(String clsName, String fieldName) {
+        try {
+            Class<?> c = Class.forName(clsName);
+            java.lang.reflect.Field f = c.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            Object old = f.get(null);
+            f.set(null, null);
+            System.out.println("SystemServerProbe: cleared " + clsName + "." + fieldName + " old=" + old);
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: clear " + clsName + "." + fieldName + " FAIL " + t);
+        }
+    }
+    static void refreshSystemPackageManager(IBinder packageBinder) {
+        try {
+            Class<?> ipmCls = Class.forName("android.content.pm.IPackageManager");
+            Class<?> stubCls = Class.forName("android.content.pm.IPackageManager$Stub");
+            Object ipm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, packageBinder);
+            System.out.println("SystemServerProbe: local IPackageManager=" + ipm);
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            System.out.println("SystemServerProbe: ActivityThread=" + at);
+            if (at != null) {
+                Object ctx = atCls.getMethod("getSystemContext").invoke(at);
+                System.out.println("SystemServerProbe: systemContext=" + ctx);
+                if (ctx != null) {
+                    java.lang.reflect.Field pmField = ctx.getClass().getDeclaredField("mPackageManager");
+                    pmField.setAccessible(true);
+                    Object apm = pmField.get(ctx);
+                    System.out.println("SystemServerProbe: cached ApplicationPackageManager=" + apm);
+                    if (apm != null) {
+                        java.lang.reflect.Field mpmField = apm.getClass().getDeclaredField("mPM");
+                        mpmField.setAccessible(true);
+                        Object old = mpmField.get(apm);
+                        mpmField.set(apm, ipm);
+                        System.out.println("SystemServerProbe: replaced ApplicationPackageManager.mPM old=" + old + " new=" + ipm);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: refreshSystemPackageManager FAIL " + c);
+        }
+    }
+    static void setField(Object obj, String name, Object val) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(obj, val);
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: setField " + obj.getClass().getSimpleName() + "." + name + " FAIL " + t);
+        }
+    }
+    static void setFieldInt(Object obj, String name, int val) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.setInt(obj, val);
+        } catch (Throwable t) {}
+    }
+    static void setFieldBool(Object obj, String name, boolean val) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.setBoolean(obj, val);
+        } catch (Throwable t) {}
+    }
+    static void setFieldFloat(Object obj, String name, float val) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.setFloat(obj, val);
+        } catch (Throwable t) {}
+    }
+    static void setFieldLong(Object obj, String name, long val) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.setLong(obj, val);
+        } catch (Throwable t) {}
+    }
+    static void preloadApexServiceClassLoaders() {
+        try {
+            Class<?> fac = Class.forName("com.android.internal.os.SystemServerClassLoaderFactory");
+            java.lang.reflect.Field f = fac.getDeclaredField("sLoadedPaths");
+            f.setAccessible(true);
+            java.util.Map map = (java.util.Map) f.get(null);
+            java.lang.reflect.Method create = fac.getDeclaredMethod("createClassLoader", String.class, ClassLoader.class);
+            create.setAccessible(true);
+            ClassLoader parent = SystemServerProbe.class.getClassLoader();
+            java.io.File[] files = new java.io.File("/system/apex").listFiles();
+            int added = 0, failed = 0;
+            if (files != null) {
+                for (java.io.File tf : files) {
+                    String n = tf.getName();
+                    String module;
+                    if (n.endsWith(".capex")) module = n.substring(0, n.length() - 6);
+                    else if (n.endsWith(".apex")) module = n.substring(0, n.length() - 5);
+                    else continue;
+                    java.io.File[] jars = new java.io.File("/apex/" + module + "/javalib").listFiles();
+                    if (jars == null) continue;
+                    for (java.io.File jf : jars) {
+                        String jn = jf.getName();
+                        if (!jn.startsWith("service-") || !jn.endsWith(".jar")) continue;
+                        String path = jf.getAbsolutePath();
+                        if (map.containsKey(path)) continue;
+                        try {
+                            Object cl = create.invoke(null, path, parent);
+                            map.put(path, cl);
+                            added++;
+                        } catch (Throwable t) {
+                            Throwable c = t.getCause() != null ? t.getCause() : t;
+                            failed++;
+                            System.out.println("SystemServerProbe: preload loader FAIL " + path + " " + c);
+                        }
+                    }
+                }
+            }
+            System.out.println("SystemServerProbe: preloaded apex service classloaders added=" + added + " failed=" + failed + " total=" + map.size());
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: preloadApexServiceClassLoaders FAIL " + c);
+        }
+    }
+    static Object makeApexInfos() throws Exception {
+        Class<?> aiCls = Class.forName("android.apex.ApexInfo");
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        java.io.File[] files = new java.io.File("/system/apex").listFiles();
+        if (files != null) {
+            for (java.io.File f : files) {
+                String n = f.getName();
+                String module;
+                if (n.endsWith(".capex")) module = n.substring(0, n.length() - 6);
+                else if (n.endsWith(".apex")) module = n.substring(0, n.length() - 5);
+                else continue;
+                if (!new java.io.File("/apex/" + module).exists()) continue;
+                Object ai = aiCls.getConstructor().newInstance();
+                aiCls.getField("moduleName").set(ai, module);
+                aiCls.getField("modulePath").set(ai, "/system/apex/" + n);
+                aiCls.getField("preinstalledModulePath").set(ai, "/system/apex/" + n);
+                aiCls.getField("isActive").setBoolean(ai, true);
+                aiCls.getField("isFactory").setBoolean(ai, true);
+                aiCls.getField("activeApexChanged").setBoolean(ai, false);
+                aiCls.getField("versionCode").setLong(ai, 1L);
+                list.add(ai);
+            }
+        }
+        Object arr = Array.newInstance(aiCls, list.size());
+        for (int i = 0; i < list.size(); i++) Array.set(arr, i, list.get(i));
+        System.out.println("SystemServerProbe: fake apex active packages=" + list.size());
+        return arr;
+    }
     static IBinder makeLocalDual(String ifaceName) throws Exception {
         Class<?> iface = Class.forName(ifaceName);
         final Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface, IBinder.class},
@@ -13,6 +181,13 @@ public class SystemServerProbe {
                     if (n.equals("equals")) return p == a[0];
                     if (n.equals("hashCode")) return System.identityHashCode(p);
                     if (n.equals("toString")) return "LocalFake(" + ifaceName + ")@" + Integer.toHexString(System.identityHashCode(p));
+                }
+                if (ifaceName.equals("android.apex.IApexService") && (n.equals("getActivePackages") || n.equals("getAllPackages"))) {
+                    try { return makeApexInfos(); } catch (Throwable t) { System.out.println("SystemServerProbe: makeApexInfos FAIL " + t); return null; }
+                }
+                if (ifaceName.equals("android.os.IIdmap2")) {
+                    if (n.equals("getIdmapPath")) return "/data/local/tmp/silver-no-idmap";
+                    if (java.util.List.class.isAssignableFrom(m.getReturnType())) return new java.util.ArrayList<>();
                 }
                 if (m.getDeclaringClass().getName().equals("android.os.IBinder")) {
                     if (n.equals("asBinder")) return p;
@@ -42,6 +217,20 @@ public class SystemServerProbe {
     public static void main(String[] args) throws Exception {
         String libDir = System.getenv("NATIVE_LIB_DIR");
         System.out.println("SystemServerProbe: libDir=" + libDir);
+        Thread diag = new Thread(() -> {
+            try { Thread.sleep(45000L); } catch (InterruptedException ie) { return; }
+            System.out.println("SystemServerProbe: DIAG thread dump");
+            System.out.flush();
+            for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+                Thread th = e.getKey();
+                if (th == Thread.currentThread()) continue;
+                System.out.println("DIAG THREAD " + th.getName() + " state=" + th.getState());
+                for (StackTraceElement ste : e.getValue()) System.out.println("DIAG     at " + ste);
+            }
+            System.out.flush();
+        }, "ProbeDiag");
+        diag.setDaemon(true);
+        diag.start();
         if (libDir == null || libDir.isEmpty()) throw new RuntimeException("NATIVE_LIB_DIR missing");
         Class<?> sc = Class.forName("silver.stub.ActivityTaskManagerInternalStub");
         sc.getMethod("loadLibrary", String.class).invoke(null, libDir + "/libsilver_aosp_stubs.so");
@@ -61,6 +250,8 @@ public class SystemServerProbe {
             "libandroidicu.so",
         };
         for (String lib : libs) System.load(libDir + "/" + lib);
+        Class<?> nimsCls = Class.forName("com.android.server.input.NativeInputManagerService$NativeImpl");
+        System.out.println("SystemServerProbe: preloaded NativeInputManagerService$NativeImpl fields=" + java.util.Arrays.toString(nimsCls.getDeclaredFields()));
         System.load("/system/lib64/libandroid_servers.so");
         System.out.println("SystemServerProbe: libandroid_servers loaded");
         try {
@@ -70,6 +261,8 @@ public class SystemServerProbe {
             System.out.println("SystemServerProbe: installed PowerManagerService native hooks after libandroid_servers");
             sc.getMethod("nativeInstallBatteryStatsHooks").invoke(null);
             System.out.println("SystemServerProbe: installed BatteryStatsService native hooks after libandroid_servers");
+            sc.getMethod("nativeInstallBinderHooks").invoke(null);
+            System.out.println("SystemServerProbe: installed Binder.getCallingUid hook -> 1000");
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("SystemServerProbe: install SystemServer hooks FAIL " + c);
@@ -100,16 +293,32 @@ public class SystemServerProbe {
                 svcCls.getMethod("setServiceWithMetadata", metaCls).invoke(svc, meta);
                 localSvcs.put(key, svc);
                 System.out.println("SystemServerProbe: local addService(" + key + ") OK");
+                if (key.equals("activity") || key.equals("activity_task")) {
+                    resetServiceSingleton("android.app.ActivityManager", "IActivityManagerSingleton");
+                    resetServiceSingleton("android.app.ActivityTaskManager", "IActivityTaskManagerSingleton");
+                }
+                if (key.equals("package")) {
+                    clearStaticField("android.app.ActivityThread", "sPackageManager");
+                    refreshSystemPackageManager(b);
+                }
                 return null;
             }
             if (n.equals("isDeclared")) return Boolean.TRUE;
             if (n.equals("registerForNotifications") || n.equals("unregisterForNotifications")) return null;
             if (n.equals("getService2") || n.equals("checkService2")) {
                 if (localSvcs.containsKey(key)) return localSvcs.get(key);
+                if (key.equals("permissionmgr") || key.equals("permission_checker")) {
+                    Object emptySvc = svcCls.getConstructor().newInstance();
+                    Object emptyMeta = metaCls.getConstructor().newInstance();
+                    metaCls.getField("service").set(emptyMeta, null);
+                    svcCls.getMethod("setServiceWithMetadata", metaCls).invoke(emptySvc, emptyMeta);
+                    return emptySvc;
+                }
                 return m.invoke(hostSm, a);
             }
             if (n.equals("getService") || n.equals("checkService")) {
                 if (local.containsKey(key)) return local.get(key);
+                if (key.equals("permissionmgr") || key.equals("permission_checker")) return null;
                 return m.invoke(hostSm, a);
             }
             if (n.equals("listServices")) {
@@ -147,8 +356,235 @@ public class SystemServerProbe {
             Class<?> logCls = Class.forName("android.util.Log");
             logCls.getMethod("setWtfHandler", lth).invoke(null, handler);
             System.out.println("SystemServerProbe: installed non-fatal Log.wtf handler");
+        try {
+            IBinder idmapBinder = makeLocalDual("android.os.IIdmap2");
+            Method addSvcIdmap = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcIdmap.setAccessible(true);
+            addSvcIdmap.invoke(null, "idmap", idmapBinder);
+            System.out.println("SystemServerProbe: published fake idmap service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake idmap FAIL " + c);
+        }
+        try {
+            IBinder healthBinder = makeLocalDual("android.hardware.health.IHealth");
+            Method addSvcHealth = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcHealth.setAccessible(true);
+            addSvcHealth.invoke(null, "android.hardware.health.IHealth/default", healthBinder);
+            sc.getMethod("nativeSetHealthBinder", IBinder.class).invoke(null, healthBinder);
+            System.out.println("SystemServerProbe: published fake AIDL IHealth/default + installed waitForService hook");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake health FAIL " + c);
+        }
+        try {
+            IBinder netmgmtBinder = makeLocalDual("android.os.INetworkManagementService");
+            Method addSvcNet = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcNet.setAccessible(true);
+            addSvcNet.invoke(null, "network_management", netmgmtBinder);
+            System.out.println("SystemServerProbe: published fake network_management service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake network_management FAIL " + c);
+        }
+        try {
+            IBinder dnsresolverBinder = makeLocalDual("android.net.connectivity.android.net.IDnsResolver");
+            Method addSvcDns = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcDns.setAccessible(true);
+            addSvcDns.invoke(null, "dnsresolver", dnsresolverBinder);
+            System.out.println("SystemServerProbe: published fake dnsresolver service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake dnsresolver FAIL " + c);
+        }
+        try {
+            IBinder netdBinder = makeLocalDual("android.net.INetd");
+            Method addSvcNetd = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcNetd.setAccessible(true);
+            addSvcNetd.invoke(null, "netd", netdBinder);
+            System.out.println("SystemServerProbe: published fake netd service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake netd FAIL " + c);
+        }
+        try {
+            IBinder voldBinder = makeLocalDual("android.os.IVold");
+            Method addSvcVold = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcVold.setAccessible(true);
+            addSvcVold.invoke(null, "vold", voldBinder);
+            sc.getMethod("nativeSetVoldBinder", IBinder.class).invoke(null, voldBinder);
+            System.out.println("SystemServerProbe: published fake vold service + waitForService hook");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake vold FAIL " + c);
+        }
+        try {
+            IBinder jobBinder = makeLocalDual("android.app.job.IJobScheduler");
+            Method addSvcJob = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcJob.setAccessible(true);
+            addSvcJob.invoke(null, "jobscheduler", jobBinder);
+            System.out.println("SystemServerProbe: published fake jobscheduler service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake jobscheduler FAIL " + c);
+        }
         } catch (Throwable t) {
             System.out.println("SystemServerProbe: install WTF handler FAIL " + t);
+        }
+        Thread fakeDisplayThread = new Thread(() -> {
+            try {
+                Class<?> lsCls = Class.forName("com.android.server.LocalServices");
+                java.lang.reflect.Method getSvc = lsCls.getMethod("getService", Class.class);
+                Class<?> dmiCls = Class.forName("android.hardware.display.DisplayManagerInternal");
+                Class<?> dmsCls = Class.forName("com.android.server.display.DisplayManagerService");
+                Class<?> ldCls = Class.forName("com.android.server.display.LogicalDisplay");
+                Object unsafe = null;
+                try {
+                    Class<?> uCls = Class.forName("sun.misc.Unsafe");
+                    java.lang.reflect.Field uf = uCls.getDeclaredField("theUnsafe");
+                    uf.setAccessible(true);
+                    unsafe = uf.get(null);
+                } catch (Throwable t) {
+                    System.out.println("SystemServerProbe: Unsafe lookup FAIL " + t);
+                }
+                for (int i = 0; i < 200; i++) {
+                    Object dmi = getSvc.invoke(null, dmiCls);
+                    if (dmi != null) {
+                        Object dms = null;
+                        for (Class<?> c = dmi.getClass(); c != null && dms == null; c = c.getSuperclass()) {
+                            for (java.lang.reflect.Field fld : c.getDeclaredFields()) {
+                                if (fld.getType() == dmsCls) {
+                                    fld.setAccessible(true);
+                                    dms = fld.get(dmi);
+                                    break;
+                                }
+                            }
+                        }
+                        System.out.println("SystemServerProbe: FakeDisplay thread DMI=" + dmi + " DMS=" + dms);
+                        if (dms != null && unsafe != null) {
+                            Object mapper = null;
+                            try {
+                                java.lang.reflect.Field mf = dmsCls.getDeclaredField("mLogicalDisplayMapper");
+                                mf.setAccessible(true);
+                                mapper = mf.get(dms);
+                            } catch (Throwable t) { System.out.println("SystemServerProbe: mapper field FAIL " + t); }
+                            Object ld = null;
+                            try {
+                                ld = unsafe.getClass().getMethod("allocateInstance", Class.class).invoke(unsafe, ldCls);
+                                java.lang.reflect.Field ef = ldCls.getDeclaredField("mIsEnabled");
+                                ef.setAccessible(true);
+                                ef.setBoolean(ld, true);
+                                java.lang.reflect.Field dif = ldCls.getDeclaredField("mDisplayId");
+                                dif.setAccessible(true);
+                                dif.setInt(ld, 0);
+                                Class<?> diCls = Class.forName("android.view.DisplayInfo");
+                                Object info = diCls.getConstructor().newInstance();
+                                Class<?> modeCls = Class.forName("android.view.Display$Mode");
+                                java.lang.reflect.Constructor<?> modeCtor = modeCls.getDeclaredConstructor(int.class, int.class, int.class, float.class);
+                                modeCtor.setAccessible(true);
+                                Object mode = modeCtor.newInstance(1, 1240, 2772, 60.0f);
+                                Object modes = Array.newInstance(modeCls, 1);
+                                Array.set(modes, 0, mode);
+                                setFieldInt(info, "displayId", 0);
+                                setFieldInt(info, "logicalWidth", 1240);
+                                setFieldInt(info, "logicalHeight", 2772);
+                                setFieldInt(info, "appWidth", 1240);
+                                setFieldInt(info, "appHeight", 2772);
+                                setFieldInt(info, "smallestNominalAppWidth", 1240);
+                                setFieldInt(info, "smallestNominalAppHeight", 2772);
+                                setFieldInt(info, "largestNominalAppWidth", 1240);
+                                setFieldInt(info, "largestNominalAppHeight", 2772);
+                                setFieldInt(info, "logicalDensityDpi", 480);
+                                setFieldFloat(info, "physicalXDpi", 440.0f);
+                                setFieldFloat(info, "physicalYDpi", 440.0f);
+                                setFieldInt(info, "rotation", 0);
+                                setFieldInt(info, "modeId", 1);
+                                setFieldInt(info, "defaultModeId", 1);
+                                setFieldInt(info, "colorMode", 0);
+                                setFieldInt(info, "supportedColorModes", 0);
+                                setFieldInt(info, "layerStack", 0);
+                                setFieldInt(info, "flags", 0);
+                                setFieldInt(info, "type", 1);
+                                setFieldInt(info, "state", 2);
+                                setFieldInt(info, "ownerUid", 1000);
+                                setFieldInt(info, "displayGroupId", 0);
+                                setFieldInt(info, "removeMode", 0);
+                                setFieldInt(info, "installOrientation", 0);
+                                setFieldBool(info, "canHostTasks", true);
+                                setFieldBool(info, "minimalPostProcessingSupported", false);
+                                setFieldFloat(info, "hdrSdrRatio", 1.0f);
+                                setFieldFloat(info, "brightnessDefault", 0.5f);
+                                setFieldFloat(info, "brightnessMinimum", 0.0f);
+                                setFieldFloat(info, "brightnessMaximum", 1.0f);
+                                java.lang.reflect.Field sf = diCls.getDeclaredField("supportedModes");
+                                sf.setAccessible(true); sf.set(info, modes);
+                                java.lang.reflect.Field asf = diCls.getDeclaredField("appsSupportedModes");
+                                asf.setAccessible(true); asf.set(info, modes);
+                                java.lang.reflect.Field scf = diCls.getDeclaredField("supportedColorModes");
+                                scf.setAccessible(true); scf.set(info, new int[]{0});
+                                setField(info, "name", "Built-in Screen");
+                                setField(info, "uniqueId", "local:0");
+                                setField(info, "ownerPackageName", "android");
+                                Class<?> dipCls = Class.forName("com.android.server.display.DisplayInfoProxy");
+                                java.lang.reflect.Constructor<?> dipCtor = dipCls.getDeclaredConstructor(diCls);
+                                dipCtor.setAccessible(true);
+                                Object dip = dipCtor.newInstance(info);
+                                setField(ld, "mInfo", dip);
+                                setField(ld, "mBaseDisplayInfo", info);
+                                setField(ld, "mOverrideDisplayInfo", info);
+                                setFieldInt(ld, "mDisplayOffsetX", 0);
+                                setFieldInt(ld, "mDisplayOffsetY", 0);
+                                Class<?> froCls = Class.forName("android.view.DisplayEventReceiver$FrameRateOverride");
+                                setField(ld, "mFrameRateOverrides", Array.newInstance(froCls, 0));
+                                setField(ld, "mUserDisabledHdrTypes", new int[0]);
+                                setField(ld, "mPendingFrameRateOverrideUids", new android.util.ArraySet<Object>());
+                                setField(ld, "mTempFrameRateOverride", new android.util.SparseArray<Object>());
+                                setField(ld, "mThermalRefreshRateThrottling", new android.util.SparseArray<Object>());
+                                setField(ld, "mDisplayPosition", new android.graphics.Point(0, 0));
+                                setField(ld, "mTempLayerStackRect", new android.graphics.Rect(0, 0, 1240, 2772));
+                                setField(ld, "mTempDisplayRect", new android.graphics.Rect(0, 0, 1240, 2772));
+                                setFieldInt(ld, "mLayerStack", 0);
+                                setFieldBool(ld, "mHasContent", true);
+                                setFieldBool(ld, "mCanHostTasks", true);
+                                setFieldInt(ld, "mDevicePosition", 0);
+                                setFieldInt(ld, "mLeadDisplayId", -1);
+                            } catch (Throwable t) { System.out.println("SystemServerProbe: allocate LogicalDisplay FAIL " + t); }
+                            if (mapper != null && ld != null) {
+                                try {
+                                    java.lang.reflect.Field sf = mapper.getClass().getDeclaredField("mLogicalDisplays");
+                                    sf.setAccessible(true);
+                                    android.util.SparseArray<Object> displays = (android.util.SparseArray<Object>) sf.get(mapper);
+                                    synchronized (dms) { }
+                                    java.lang.reflect.Field syncF = dmsCls.getDeclaredField("mSyncRoot");
+                                    syncF.setAccessible(true);
+                                    Object sync = syncF.get(dms);
+                                    synchronized (sync) {
+                                        displays.put(0, ld);
+                                        sync.notifyAll();
+                                    }
+                                    System.out.println("SystemServerProbe: injected fake LogicalDisplay id0 into mapper, displays.size=" + displays.size());
+                                } catch (Throwable t) { System.out.println("SystemServerProbe: inject display FAIL " + t); }
+                            }
+                        }
+                        return;
+                    }
+                    Thread.sleep(50);
+                }
+                System.out.println("SystemServerProbe: FakeDisplay thread timed out waiting for DMI");
+            } catch (Throwable t) {
+                System.out.println("SystemServerProbe: FakeDisplay thread FAIL " + t);
+            }
+        }, "FakeDisplayInjector");
+        fakeDisplayThread.setDaemon(true);
+        fakeDisplayThread.start();
+        preloadApexServiceClassLoaders();
+        try {
+            Class<?> cfi = Class.forName("android.net.ConnectivityFrameworkInitializer");
+            cfi.getMethod("registerServiceWrappers").invoke(null);
+            System.out.println("SystemServerProbe: registered ConnectivityFrameworkInitializer service wrappers");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: ConnectivityFrameworkInitializer FAIL " + c);
         }
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
