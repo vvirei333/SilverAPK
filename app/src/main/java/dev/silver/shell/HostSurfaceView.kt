@@ -29,8 +29,10 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.Toast
+import android.app.Activity
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -87,6 +89,58 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var mirrorFrames = 0
     private var mirrorLastLog = 0L
     private var mirrorDirty = false
+    private var perfFps = 0f
+    private var perfFrameMs = 0f
+    private var perfMemMb = 0
+    private var perfWindowStartNs = 0L
+    private var perfWindowFrames = 0
+    private var perfLastUpdateNs = 0L
+    private var perfPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(130, 255, 170)
+        textSize = 24f
+        typeface = Typeface.MONOSPACE
+        setShadowLayer(2f, 0f, 0f, Color.BLACK)
+    }
+    private var perfBgPaint = Paint().apply { color = Color.argb(150, 0, 0, 0) }
+    private var guestReadyFile = File(sfs, "guest-ready").also { runCatching { it.delete() } }
+    @Volatile private var guestReady = false
+    @Volatile private var guestHalted = false
+    private var loaderDoneNs = 0L
+    private var bootStartMs = SystemClock.elapsedRealtime()
+    @Volatile private var locked = false
+    @Volatile private var activeButton: String? = null
+    @Volatile private var buttonRects: List<Pair<String, RectF>> = emptyList()
+    @Volatile private var toggleRect: RectF? = null
+    @Volatile private var toolbarCollapsed = false
+    @Volatile private var shuttingDown = false
+    private var shutdownStartNs = 0L
+    private var hostFullscreen = false
+    private var lastActionLogFile = File(sfs, "host-actions.txt")
+    private val toolbarBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(165, 12, 18, 28) }
+    private val toolbarStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.argb(150, 130, 200, 255)
+    }
+    private val toolbarTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 26f
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+    private val loaderTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 64f
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+    private val loaderSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(160, 190, 220)
+        textSize = 28f
+        textAlign = Paint.Align.CENTER
+    }
+    private val loaderBarBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(34, 44, 60) }
+    private val loaderBarFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(90, 170, 255) }
     private var guestDirty = false
     private var touchDirty = false
     private var hostStatusSeq = 0
@@ -233,7 +287,9 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                             }
                         }
                     }
-                    frame == 0L || mirrorDirty || guestDirty || touchDirty || desktopDirty
+                    frame == 0L || mirrorDirty || guestDirty || touchDirty || desktopDirty || shuttingDown ||
+                        (!guestReady && !guestHalted) ||
+                        (guestReady && loaderDoneNs != 0L && System.nanoTime() - loaderDoneNs < 400_000_000L)
                 }
                 wanted = shouldDraw
                 val nowNs = System.nanoTime()
@@ -248,7 +304,47 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     canvas = hw ?: holder.lockCanvas()
                     hwCanvas = hw != null
                     if (canvas != null) {
-                        drawFrame(canvas)
+                        val nowNs = System.nanoTime()
+                        val readyOnDisk = guestReadyFile.exists()
+                        if (!guestHalted && readyOnDisk && !guestReady) {
+                            guestReady = true
+                            loaderDoneNs = nowNs
+                        } else if (guestHalted && guestReady) {
+                            guestReady = false
+                        }
+                        val fading = guestReady && loaderDoneNs != 0L && nowNs - loaderDoneNs < 400_000_000L
+                        if (shuttingDown) {
+                            if (guestReady && !guestHalted) drawFrame(canvas) else drawLoadingScreen(canvas)
+                            val t = ((nowNs - shutdownStartNs) / 650_000_000.0).coerceIn(0.0, 1.0)
+                            canvas.drawColor(Color.argb((255 * t).toInt().coerceIn(0, 255), 0, 0, 0))
+                            if (t >= 1.0) {
+                                shuttingDown = false
+                                NativeRuntime.stopAosp()
+                                runCatching { guestReadyFile.delete() }
+                                guestReady = false
+                                guestHalted = true
+                                bootStartMs = SystemClock.elapsedRealtime()
+                                synchronized(lock) { mirrorDirty = true }
+                            }
+                        } else if (locked) {
+                            drawLockedScreen(canvas)
+                        } else if (!guestReady || fading) {
+                            if (guestReady) drawFrame(canvas)
+                            val alpha = if (!guestReady) 255 else (255 - ((nowNs - loaderDoneNs) * 255L / 400_000_000L)).toInt().coerceIn(0, 255)
+                            val sc = canvas.saveLayerAlpha(0f, 0f, canvas.width.toFloat(), canvas.height.toFloat(), alpha)
+                            drawLoadingScreen(canvas)
+                            canvas.restoreToCount(sc)
+                        } else if (locked) {
+                            drawLockedScreen(canvas)
+                        } else {
+                            drawFrame(canvas)
+                        }
+                        drawToolbar(canvas)
+                        drawPerfOverlay(canvas)
+                        if (guestReady && loaderDoneNs != 0L && nowNs - loaderDoneNs >= 400_000_000L) {
+                            loaderDoneNs = 0L
+                            synchronized(lock) { mirrorDirty = true }
+                        }
                         frame++
                         drew = true
                         lastDrawNs = System.nanoTime()
@@ -274,7 +370,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                                 "dev=${if (shared != null) "mapped" else "missing"} " +
                                 "guest=${guestW}x${guestH} seq=$lastSeq " +
                                 "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
-                                "mirrorFrames=$mirrorFrames desktop=${if (desktopActive) 1 else 0} hw=${if (hwCanvas) 1 else 0} wp=${gsiWallpaper?.width ?: 0}x${gsiWallpaper?.height ?: 0}\n",
+                                "mirrorFrames=$mirrorFrames desktop=${if (desktopActive) 1 else 0} hw=${if (hwCanvas) 1 else 0} wp=${gsiWallpaper?.width ?: 0}x${gsiWallpaper?.height ?: 0} perf=${String.format(Locale.US, "%.1ffps_%.1fms_%dMB", perfFps, perfFrameMs, perfMemMb)}\n",
                         )
                     }
                 }
@@ -627,6 +723,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             mirrorFrames++
             mirrorDirty = true
         }
+        updatePerfStats()
         val desk = buf.getInt(MIRROR_DESKTOP_OFF) == 1
         if (desk != desktopActive) {
             desktopActive = desk
@@ -641,6 +738,232 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 mirrorLastLog = now
             }
         }
+    }
+
+    private fun readProcRssMb(pid: Int): Int {
+        return runCatching {
+            val f = if (pid <= 0) File("/proc/self/status") else File("/proc/$pid/status")
+            f.readLines().firstOrNull { it.startsWith("VmRSS:") }
+                ?.trim()?.split(Regex("\\s+"))?.getOrNull(1)?.toLongOrNull()?.let { (it / 1024L).toInt() } ?: 0
+        }.getOrNull() ?: 0
+    }
+
+    private fun updatePerfStats() {
+        val now = System.nanoTime()
+        if (perfWindowStartNs == 0L) {
+            perfWindowStartNs = now
+            perfWindowFrames = mirrorFrames
+            perfLastUpdateNs = now
+            return
+        }
+        if (now - perfLastUpdateNs < 500_000_000L) return
+        val elapsed = (now - perfWindowStartNs).coerceAtLeast(1L)
+        val frames = mirrorFrames - perfWindowFrames
+        perfFps = frames * 1_000_000_000f / elapsed.toFloat()
+        perfFrameMs = if (perfFps > 0.05f) 1000f / perfFps else 0f
+        var mem = readProcRssMb(0)
+        val probePid = runCatching { File(sfs, "probe.pid").readText().trim().toIntOrNull() }.getOrNull() ?: 0
+        if (probePid > 0) mem += readProcRssMb(probePid)
+        perfMemMb = mem
+        perfWindowStartNs = now
+        perfWindowFrames = mirrorFrames
+        perfLastUpdateNs = now
+    }
+
+    private fun drawPerfOverlay(canvas: Canvas) {
+        val txt = String.format(Locale.US, "%4.1ffps %4.1fms %4dMB", perfFps, perfFrameMs, perfMemMb)
+        val tw = perfPaint.measureText(txt)
+        val x = canvas.width - tw - 18f
+        val y = 122f
+        canvas.drawRect(x - 10f, y - 27f, x + tw + 10f, y + 9f, perfBgPaint)
+        canvas.drawText(txt, x, y, perfPaint)
+    }
+
+    private fun enqueueNav(type: Int) {
+        synchronized(lock) {
+            val buf = shared ?: return
+            runCatching {
+                val head = buf.getInt(INPUT_OFF)
+                val tail = buf.getInt(INPUT_OFF + 4)
+                val next = (head + 1) % INPUT_EVENTS
+                if (next != tail) {
+                    val off = INPUT_DATA + head * INPUT_EVENT_SIZE
+                    buf.putInt(off, type)
+                    buf.putInt(off + 4, 0)
+                    buf.putInt(off + 8, 0)
+                    buf.putInt(off + 12, 0)
+                    buf.putInt(INPUT_OFF, next)
+                }
+            }
+        }
+    }
+
+    private fun logHostAction(action: String) {
+        runCatching {
+            val line = java.text.SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(java.util.Date()) + " action=" + action + " ready=" + guestReady + " halted=" + guestHalted + " locked=" + locked + " collapsed=" + toolbarCollapsed + "\n"
+            lastActionLogFile.appendText(line)
+        }
+    }
+
+    private fun performToolbarAction(id: String) {
+        logHostAction(id)
+        when (id) {
+            "__TOGGLE" -> {
+                toolbarCollapsed = !toolbarCollapsed
+                synchronized(lock) { mirrorDirty = true }
+                return
+            }
+            "BACK", "HOME", "REC" -> {
+                if (!guestReady || guestHalted) {
+                    runCatching { Toast.makeText(context, "System is booting...", Toast.LENGTH_SHORT).show() }
+                    return
+                }
+                enqueueNav(when (id) { "BACK" -> 10; "HOME" -> 11; else -> 12 })
+            }
+            "FULL" -> {
+                hostFullscreen = !hostFullscreen
+                val act = context as? Activity
+                val w = act?.window
+                if (w != null) {
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            val ic = w.insetsController
+                            if (hostFullscreen) ic?.hide(android.view.WindowInsets.Type.systemBars())
+                            else ic?.show(android.view.WindowInsets.Type.systemBars())
+                        } else {
+                            @Suppress("DEPRECATION")
+                            w.decorView.systemUiVisibility = if (hostFullscreen)
+                                android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+                                    android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                    android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            else 0
+                        }
+                    } catch (_: Throwable) {}
+                }
+                runCatching { Toast.makeText(context, "Fullscreen ${if (hostFullscreen) "ON" else "OFF"}", Toast.LENGTH_SHORT).show() }
+            }
+            "VOL" -> {
+                runCatching {
+                    val am = context.getSystemService(AudioManager::class.java)
+                    am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    val cur = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                    val max = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1
+                    Toast.makeText(context, "Volume ${(cur * 100 / max.coerceAtLeast(1))}%", Toast.LENGTH_SHORT).show()
+                }
+            }
+            "LOCK" -> {
+                locked = !locked
+                synchronized(lock) { mirrorDirty = true }
+                runCatching { Toast.makeText(context, if (locked) "Locked" else "Wake", Toast.LENGTH_SHORT).show() }
+            }
+            "OFF" -> {
+                if (shuttingDown) return
+                // Do not allow shutdown while the guest OS is still booting the first time.
+                if (!guestReady && !guestHalted) {
+                    runCatching { Toast.makeText(context, "System is booting — shutdown locked", Toast.LENGTH_SHORT).show() }
+                    return
+                }
+                if (NativeRuntime.aospRunning.value) {
+                    // Smooth fade to black, then stop the guest OS.
+                    shuttingDown = true
+                    shutdownStartNs = System.nanoTime()
+                    synchronized(lock) { mirrorDirty = true }
+                    runCatching { Toast.makeText(context, "Shutting down...", Toast.LENGTH_SHORT).show() }
+                } else {
+                    guestHalted = false
+                    bootStartMs = SystemClock.elapsedRealtime()
+                    runCatching { guestReadyFile.delete() }
+                    NativeRuntime.startAosp(context)
+                }
+                synchronized(lock) { mirrorDirty = true }
+            }
+        }
+    }
+
+    private fun drawToolbar(canvas: Canvas) {
+        val bootLocked = !guestReady && !guestHalted
+        if (toolbarCollapsed) {
+            buttonRects = emptyList()
+            val tr = RectF(canvas.width - 176f, canvas.height - 96f, canvas.width - 20f, canvas.height - 20f)
+            toggleRect = tr
+            toolbarBgPaint.color = Color.argb(185, 12, 18, 28)
+            canvas.drawRoundRect(tr, 34f, 34f, toolbarBgPaint)
+            canvas.drawRoundRect(tr, 34f, 34f, toolbarStrokePaint)
+            toolbarTextPaint.color = Color.WHITE
+            toolbarTextPaint.textSize = 28f
+            val ty = tr.centerY() - (toolbarTextPaint.ascent() + toolbarTextPaint.descent()) * 0.5f
+            canvas.drawText("MENU ▲", tr.centerX(), ty, toolbarTextPaint)
+            toolbarTextPaint.textSize = 30f
+            return
+        }
+        val labels = listOf(
+            "BACK" to "BACK", "HOME" to "HOME", "REC" to "REC",
+            "FULL" to "FULL", "VOL" to "VOL", "LOCK" to (if (locked) "WAKE" else "LOCK"), "OFF" to (if (guestHalted) "BOOT" else "OFF"),
+        )
+        val bw = 148f
+        val bh = 112f
+        val gap = 8f
+        val toggleW = 64f
+        val total = labels.size * bw + (labels.size - 1) * gap + gap + toggleW
+        val x0 = (canvas.width - total) * 0.5f
+        val y0 = canvas.height - bh - 16f
+        val rects = ArrayList<Pair<String, RectF>>(labels.size)
+        toolbarTextPaint.textSize = 30f
+        for ((i, item) in labels.withIndex()) {
+            val r = RectF(x0 + i * (bw + gap), y0, x0 + i * (bw + gap) + bw, y0 + bh)
+            rects.add(item.first to r)
+            val disabled = (item.first == "OFF" && bootLocked) || shuttingDown
+            toolbarBgPaint.color = if (disabled) Color.argb(120, 30, 34, 42) else Color.argb(180, 12, 18, 28)
+            canvas.drawRoundRect(r, 38f, 38f, toolbarBgPaint)
+            canvas.drawRoundRect(r, 38f, 38f, toolbarStrokePaint)
+            toolbarTextPaint.color = if (disabled) Color.argb(90, 220, 230, 240) else Color.WHITE
+            val ty = r.centerY() - (toolbarTextPaint.ascent() + toolbarTextPaint.descent()) * 0.5f
+            canvas.drawText(item.second, r.centerX(), ty, toolbarTextPaint)
+        }
+        val tr = RectF(x0 + labels.size * bw + (labels.size - 1) * gap + gap, y0,
+            x0 + total, y0 + bh)
+        toggleRect = tr
+        toolbarBgPaint.color = Color.argb(180, 12, 18, 28)
+        canvas.drawRoundRect(tr, 30f, 30f, toolbarBgPaint)
+        canvas.drawRoundRect(tr, 30f, 30f, toolbarStrokePaint)
+        toolbarTextPaint.color = Color.WHITE
+        toolbarTextPaint.textSize = 24f
+        val tty = tr.centerY() - (toolbarTextPaint.ascent() + toolbarTextPaint.descent()) * 0.5f
+        canvas.drawText("▼", tr.centerX(), tty, toolbarTextPaint)
+        toolbarTextPaint.textSize = 30f
+        toolbarTextPaint.color = Color.WHITE
+        buttonRects = rects
+    }
+
+    private fun drawLoadingScreen(canvas: Canvas) {
+        val w = canvas.width.toFloat()
+        val h = canvas.height.toFloat()
+        canvas.drawColor(Color.rgb(8, 11, 18))
+        canvas.drawText("WerewolfOS GSI", w * 0.5f, h * 0.42f, loaderTitlePaint)
+        val elapsed = SystemClock.elapsedRealtime() - bootStartMs
+        val progress = if (guestHalted) 0f else minOf(0.94f, elapsed / 52000f)
+        val bw = w * 0.62f
+        val bh = 18f
+        val left = (w - bw) * 0.5f
+        val top = h * 0.48f
+        canvas.drawRoundRect(RectF(left, top, left + bw, top + bh), 9f, 9f, loaderBarBgPaint)
+        val fillW = (bw * progress).coerceAtLeast(18f)
+        canvas.drawRoundRect(RectF(left, top, left + fillW, top + bh), 9f, 9f, loaderBarFillPaint)
+        val pct = (progress * 100f).toInt()
+        val sub = when {
+            guestHalted -> "System halted — press BOOT"
+            else -> "Booting crDroid GSI... ${pct}%"
+        }
+        canvas.drawText(sub, w * 0.5f, top + 78f, loaderSubPaint)
+        canvas.drawText("sync: host time · battery · wifi · sound", w * 0.5f, top + 124f, loaderSubPaint)
+    }
+
+    private fun drawLockedScreen(canvas: Canvas) {
+        canvas.drawColor(Color.BLACK)
+        val w = canvas.width.toFloat()
+        val h = canvas.height.toFloat()
+        canvas.drawText("Locked", w * 0.5f, h * 0.45f, loaderTitlePaint)
+        canvas.drawText("tap to wake", w * 0.5f, h * 0.45f + 72f, loaderSubPaint)
     }
 
     private fun drawGsiWallpaper(canvas: Canvas) {
@@ -1758,6 +2081,34 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            val tr = toggleRect
+            val hit = buttonRects.firstOrNull { it.second.contains(event.x, event.y) }?.first
+                ?: if (tr != null && tr.contains(event.x, event.y)) "__TOGGLE" else null
+            if (hit != null) {
+                activeButton = hit
+                synchronized(lock) { mirrorDirty = true }
+                return true
+            }
+        }
+        val ab = activeButton
+        if (ab != null) {
+            if (action == MotionEvent.ACTION_UP) {
+                activeButton = null
+                performToolbarAction(ab)
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                activeButton = null
+            }
+            return true
+        }
+        if (locked) {
+            if (action == MotionEvent.ACTION_UP) {
+                locked = false
+                synchronized(lock) { mirrorDirty = true }
+            }
+            return true
+        }
+        if (!guestReady && !guestHalted) return true
         if (!desktopActive || !customDesktopEnabled) {
             val type = when (action) {
                 MotionEvent.ACTION_DOWN -> 0

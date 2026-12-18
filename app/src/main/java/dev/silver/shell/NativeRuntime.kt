@@ -344,6 +344,7 @@ object NativeRuntime {
                     "/apex/com.android.healthfitness/javalib/service-healthfitness.jar",
                     "/apex/com.android.virt/javalib/service-virtualization.jar",
                 ).joinToString(":")
+                runCatching { File(files, "root/sfs/guest-ready").delete() }
                 val builder = ProcessBuilder(
                     "/system/bin/app_process64",
                     "-Xhidden-api-policy:disabled",
@@ -372,6 +373,7 @@ object NativeRuntime {
                 reader.start()
                 val code = started.waitFor()
                 append("aosp: probe exited rc=$code")
+                runCatching { File(files, "root/sfs/guest-ready").delete() }
             } catch (throwable: Throwable) {
                 append("aosp error: ${throwable.message ?: throwable.javaClass.simpleName}")
             } finally {
