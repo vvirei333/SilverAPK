@@ -19,5 +19,5 @@ fi
 
 OUT="$ROOT/app/src/main/jniLibs/arm64-v8a/libskernel.so"
 mkdir -p "$(dirname "$OUT")"
-"$CC" -O2 -Wall -Wextra -fPIE -pie -o "$OUT" "$ROOT/runtime/skernel/skernel.c"
+"$CC" -O2 -Wall -Wextra -fPIE -pie -ldl -o "$OUT" "$ROOT/runtime/skernel/skernel.c"
 echo "build-skernel: wrote $OUT"

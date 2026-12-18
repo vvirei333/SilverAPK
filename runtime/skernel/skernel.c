@@ -39,6 +39,7 @@
 #include <poll.h>
 
 #include "net_bridge.h"
+#include "host_drivers.h"
 
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
@@ -110,6 +111,9 @@
 #define SYS_SPAWN_LINUX_ARGS 116
 #define SYS_DRIVER_BOUND 104
 #define SYS_HOST_DISPLAY_MAP 130
+#define SYS_HOST_GPU_INFO 131
+#define SYS_HOST_GPU_CLEAR 132
+#define SYS_HOST_DRIVER_INFO 133
 
 struct silver_dir_entry {
     uint8_t name[256];
@@ -1329,6 +1333,31 @@ static uint64_t handle_silver_syscall(struct sigcontext *sc) {
         if (va == MAP_FAILED) return SILVER_SYSCALL_ERROR;
         mapped = (uint64_t)(uintptr_t)va;
         return mapped;
+    }
+    case SYS_HOST_GPU_INFO: {
+        if (a1 == 0 || a1 > 512) return SILVER_SYSCALL_ERROR;
+        char tmp[512];
+        int n = sk_host_gpu_info(tmp, sizeof(tmp));
+        if (n < 0) return SILVER_SYSCALL_ERROR;
+        if ((uint64_t)n > a1) n = (int)a1;
+        if (n > 0 && !guest_range_ok(a0, (uint64_t)n)) return SILVER_SYSCALL_ERROR;
+        if (n > 0) memcpy((void *)(uintptr_t)a0, tmp, (size_t)n);
+        return (uint64_t)n;
+    }
+    case SYS_HOST_GPU_CLEAR: {
+        uint32_t out = 0;
+        if (sk_host_gpu_clear((uint32_t)a0, &out) != 0) return SILVER_SYSCALL_ERROR;
+        return (uint64_t)out;
+    }
+    case SYS_HOST_DRIVER_INFO: {
+        if (a1 == 0 || a1 > 256) return SILVER_SYSCALL_ERROR;
+        char tmp[256];
+        int n = sk_host_driver_info(tmp, sizeof(tmp));
+        if (n < 0) return SILVER_SYSCALL_ERROR;
+        if ((uint64_t)n > a1) n = (int)a1;
+        if (n > 0 && !guest_range_ok(a0, (uint64_t)n)) return SILVER_SYSCALL_ERROR;
+        if (n > 0) memcpy((void *)(uintptr_t)a0, tmp, (size_t)n);
+        return (uint64_t)n;
     }
     case SYS_SPAWN_LINUX_PATH: {
         char path[400];
