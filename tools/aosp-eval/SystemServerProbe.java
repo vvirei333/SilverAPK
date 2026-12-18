@@ -1260,6 +1260,7 @@ public class SystemServerProbe {
     static final IBinder gFakeProviderBinder = new android.os.Binder();
     static final java.util.Set<String> gFakeProviderLogged = new java.util.HashSet<>();
     static final java.util.Map<String, String> gFakeSettings = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.concurrent.atomic.AtomicInteger gFakeProvLog = new java.util.concurrent.atomic.AtomicInteger();
     static String fakeSettingValue(String key) {
         if (key == null) return null;
         String v = gFakeSettings.get(key);
@@ -1302,6 +1303,7 @@ public class SystemServerProbe {
                         boolean isSettings = uri != null && uri.getAuthority() != null && uri.getAuthority().contains("settings");
                         if (isSettings) {
                             String key = (selArgs != null && selArgs.length > 0) ? selArgs[0] : null;
+                            if (gFakeProvLog.getAndIncrement() < 12) System.out.println("SystemServerProbe: fake query settings uri=" + uri + " proj=" + java.util.Arrays.toString(proj) + " key=" + key + " -> " + fakeSettingValue(key));
                             if (key != null && proj != null && proj.length > 0) {
                                 android.database.MatrixCursor c = new android.database.MatrixCursor(proj);
                                 Object[] row = new Object[proj.length];
@@ -1342,6 +1344,7 @@ public class SystemServerProbe {
                             }
                         }
                         android.os.Bundle out = new android.os.Bundle();
+                        if (gFakeProvLog.getAndIncrement() < 12) System.out.println("SystemServerProbe: fake call method=" + method + " key=" + key + " extras=" + extras + " -> " + fakeSettingValue(key));
                         if (method != null && method.toUpperCase(java.util.Locale.US).startsWith("SET")) {
                             if (key != null && extras != null) {
                                 String val = extras.getString("value");
@@ -1379,6 +1382,13 @@ public class SystemServerProbe {
             pi.exported = true;
             pi.enabled = true;
             pi.grantUriPermissions = true;
+            android.content.pm.ApplicationInfo fai = new android.content.pm.ApplicationInfo();
+            fai.packageName = "android";
+            try { setField(fai, "uid", 1000); } catch (Throwable ig) {}
+            fai.sourceDir = "/system/framework/framework-res.apk";
+            fai.publicSourceDir = "/system/framework/framework-res.apk";
+            fai.enabled = true;
+            pi.applicationInfo = fai;
             java.lang.reflect.Constructor<?> ctor = cphCls.getConstructor(android.content.pm.ProviderInfo.class);
             Object holder = ctor.newInstance(pi);
             java.lang.reflect.Field pf = cphCls.getDeclaredField("provider");
