@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.WallpaperManager
 import android.content.ClipData
-import android.content.ComponentName
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -25,6 +24,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.text.TextPaint
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -99,14 +99,39 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var audioTrack: AudioTrack? = null
     private var audioTotal = 0L
 
-    private data class LauncherApp(val component: ComponentName, val label: String, val icon: Drawable)
-    private data class DesktopHit(val app: LauncherApp, val left: Float, val top: Float, val right: Float, val bottom: Float)
+    private data class GsiApp(val id: String, val label: String, val bg: Int, val fg: Int = Color.WHITE)
+    private data class DesktopHit(val app: GsiApp, val left: Float, val top: Float, val right: Float, val bottom: Float)
 
+    private val gsiApps: List<GsiApp> = listOf(
+        GsiApp("phone", "Phone", 0xFF34A853.toInt()),
+        GsiApp("messages", "Messages", 0xFF1A73E8.toInt()),
+        GsiApp("contacts", "Contacts", 0xFF4285F4.toInt()),
+        GsiApp("camera", "Camera", 0xFF3C4043.toInt()),
+        GsiApp("gallery", "Gallery", 0xFFEA4335.toInt()),
+        GsiApp("clock", "Clock", 0xFF1F2937.toInt()),
+        GsiApp("calculator", "Calculator", 0xFF1A73E8.toInt()),
+        GsiApp("calendar", "Calendar", 0xFFF5F5F5.toInt(), 0xFF1A73E8.toInt()),
+        GsiApp("settings", "Settings", 0xFF5F6368.toInt()),
+        GsiApp("files", "Files", 0xFF4285F4.toInt()),
+        GsiApp("music", "Music", 0xFFEA4335.toInt()),
+        GsiApp("browser", "Browser", 0xFF1A73E8.toInt()),
+        GsiApp("recorder", "Recorder", 0xFFEA4335.toInt()),
+        GsiApp("email", "Email", 0xFF4285F4.toInt()),
+        GsiApp("weather", "Weather", 0xFF00ACC1.toInt()),
+        GsiApp("maps", "Maps", 0xFF34A853.toInt()),
+        GsiApp("notes", "Notes", 0xFFF9AB00.toInt(), 0xFF202124.toInt()),
+        GsiApp("radio", "FM Radio", 0xFF8E24AA.toInt()),
+        GsiApp("downloads", "Downloads", 0xFF00ACC1.toInt()),
+        GsiApp("themes", "Themes", 0xFF7B1FA2.toInt()),
+    )
+    private val gsiDockIds = listOf("phone", "messages", "browser", "camera")
+    private val gsiDock: List<GsiApp> by lazy { gsiDockIds.mapNotNull { id -> gsiApps.firstOrNull { it.id == id } } }
+    private val gsiGrid: List<GsiApp> by lazy { gsiApps.filter { it.id !in gsiDockIds } }
+
+    @Volatile private var openGsiApp: GsiApp? = null
     @Volatile private var desktopActive = false
     private var desktopDirty = false
     private var desktopAppsLoaded = false
-    private var dockApps: List<LauncherApp> = emptyList()
-    private var gridApps: List<LauncherApp> = emptyList()
     private var wallpaperDrawable: Drawable? = null
     @Volatile private var desktopHits: List<DesktopHit> = emptyList()
     private var desktopLastMinute = -1L
@@ -114,6 +139,27 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var desktopDownHit: DesktopHit? = null
     private var desktopDownX = 0f
     private var desktopDownY = 0f
+    private var gsiPressActive = false
+    private var gsiDownMirrorX = 0f
+    private var gsiDownMirrorY = 0f
+    private var desktopPage = 0
+    private var desktopSwipeOffset = 0f
+    private var desktopSwipeTracking = false
+    private var desktopSwipeHorizontal = false
+    private var desktopSwipeMoved = false
+    private var desktopSwipeFromIcon = false
+    private var desktopSwipeStartX = 0f
+    private var desktopSwipeStartY = 0f
+    private var desktopSwipeLastX = 0f
+    private var pendingForward = false
+    private var pendingForwarded = false
+    private var pendingDownX = 0f
+    private var pendingDownY = 0f
+    private var pendingDownPressure = 0f
+    private var gsiStatusForwarding = false
+    @Volatile private var hostBatteryLevel = 84
+    @Volatile private var hostWifi = 0
+    @Volatile private var hostMobile = 0
     private val desktopPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val desktopTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -166,10 +212,19 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     refreshMirrorFrame()
                     refreshGuestFrame()
                     if (desktopActive) {
-                        val minute = System.currentTimeMillis() / 60000L
+                        val nowMs = System.currentTimeMillis()
+                        val minute = nowMs / 60000L
                         if (minute != desktopLastMinute) {
                             desktopLastMinute = minute
                             desktopDirty = true
+                        }
+                        val open = openGsiApp
+                        if (open != null && open.id == "clock") {
+                            val sec = nowMs / 1000L
+                            if (sec != desktopLastMinute) {
+                                desktopLastMinute = sec
+                                desktopDirty = true
+                            }
                         }
                     }
                     frame == 0L || mirrorDirty || guestDirty || touchDirty || desktopDirty
@@ -440,6 +495,9 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             }.getOrDefault(0)
         }
         if (wifi == 1 && wifiLevel <= 0) wifiLevel = 3
+        hostBatteryLevel = if (level in 0..100) level else hostBatteryLevel
+        hostWifi = wifi
+        hostMobile = mobile
         val am = ctx.getSystemService(android.media.AudioManager::class.java)
         val ringer = am?.ringerMode ?: -1
         val musicVol = am?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
@@ -589,53 +647,15 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         return true
     }
 
-    private fun ensureDesktopApps() {
+    private fun prepareGsiDesktop() {
         if (desktopAppsLoaded) return
         desktopAppsLoaded = true
-        try {
-            val pm = context.packageManager
-            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = pm.queryIntentActivities(intent, 0)
-            val seen = HashSet<String>()
-            val apps = ArrayList<LauncherApp>()
-            for (ri in resolved) {
-                val ai = ri.activityInfo ?: continue
-                val comp = ComponentName(ai.packageName, ai.name)
-                val key = comp.flattenToString()
-                if (!seen.add(key)) continue
-                if (comp.packageName == context.packageName) continue
-                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(comp.packageName)
-                val icon = runCatching { ri.loadIcon(pm) }.getOrNull() ?: continue
-                apps.add(LauncherApp(comp, label, icon))
-            }
-            apps.sortBy { it.label.lowercase(Locale.getDefault()) }
-            val preferred = listOf(
-                "com.android.dialer", "com.google.android.dialer",
-                "com.android.messaging", "com.google.android.apps.messaging",
-                "com.android.chrome", "org.mozilla.firefox", "com.android.browser",
-                "com.android.camera2", "com.android.camera", "com.android.deskclock",
-                "com.android.gallery3d", "com.google.android.apps.photos",
+        wallpaperDrawable = runCatching { WallpaperManager.getInstance(context).drawable }.getOrNull()
+        runCatching {
+            File(sfs, "host-desktop.txt").writeText(
+                "mode=gsi apps=${gsiApps.size} dock=${gsiDock.joinToString(",") { it.label }} " +
+                    "grid=${gsiGrid.joinToString(",") { it.label }} wallpaper=${wallpaperDrawable != null}\n",
             )
-            val dock = ArrayList<LauncherApp>()
-            for (pkg in preferred) {
-                if (dock.size >= 4) break
-                val found = apps.firstOrNull { it.component.packageName == pkg } ?: continue
-                if (dock.none { it.component == found.component }) dock.add(found)
-            }
-            for (app in apps) {
-                if (dock.size >= 4) break
-                if (dock.none { it.component == app.component }) dock.add(app)
-            }
-            dockApps = dock
-            gridApps = apps.filter { a -> dock.none { it.component == a.component } }.take(20)
-            wallpaperDrawable = runCatching { WallpaperManager.getInstance(context).drawable }.getOrNull()
-            runCatching {
-                File(sfs, "host-desktop.txt").writeText(
-                    "apps=${apps.size} dock=${dock.joinToString(",") { it.component.packageName }} " +
-                        "grid=${gridApps.joinToString(",") { it.component.packageName }}\n",
-                )
-            }
-        } catch (_: Throwable) {
         }
     }
 
@@ -643,8 +663,452 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         return if (label.length <= maxChars) label else label.substring(0, maxChars - 1) + "…"
     }
 
+    private fun drawHostStatusIcons(canvas: Canvas, mw: Float) {
+        val y = 42f
+        desktopPaint.style = Paint.Style.FILL
+        desktopPaint.strokeCap = Paint.Cap.ROUND
+        desktopPaint.strokeJoin = Paint.Join.ROUND
+        // Battery percentage + outline
+        val lvl = hostBatteryLevel.coerceIn(0, 100)
+        desktopTextPaint.textAlign = Paint.Align.RIGHT
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 30f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText("$lvl%", mw - 124f, y + 11f, desktopTextPaint)
+        desktopPaint.style = Paint.Style.STROKE
+        desktopPaint.strokeWidth = 4f
+        desktopPaint.color = Color.WHITE
+        val bx = mw - 112f
+        canvas.drawRoundRect(RectF(bx, y - 16f, bx + 70f, y + 18f), 8f, 8f, desktopPaint)
+        desktopPaint.style = Paint.Style.FILL
+        canvas.drawRoundRect(RectF(bx + 72f, y - 6f, bx + 79f, y + 8f), 3f, 3f, desktopPaint)
+        desktopPaint.color = if (lvl <= 20) Color.rgb(244, 67, 54) else Color.rgb(102, 187, 106)
+        val fw = 62f * lvl / 100f
+        if (fw > 2f) canvas.drawRoundRect(RectF(bx + 4f, y - 12f, bx + 4f + fw, y + 14f), 5f, 5f, desktopPaint)
+        // Wi-Fi arcs
+        val wx = bx - 94f
+        val wy = y + 14f
+        desktopPaint.color = Color.WHITE
+        desktopPaint.style = Paint.Style.STROKE
+        desktopPaint.strokeWidth = 5f
+        for (r in floatArrayOf(36f, 24f, 12f)) {
+            canvas.drawArc(RectF(wx - r, wy - r, wx + r, wy + r), -135f, 90f, false, desktopPaint)
+        }
+        desktopPaint.style = Paint.Style.FILL
+        canvas.drawCircle(wx, wy - 2f, 4.5f, desktopPaint)
+        // Signal bars
+        val sx = wx - 86f
+        desktopPaint.color = 0x88FFFFFF.toInt()
+        var bar = 0
+        while (bar < 4) {
+            val bh = 10f + bar * 8f
+            desktopPaint.color = if (hostMobile == 1 || true) Color.WHITE else 0x55FFFFFF.toInt()
+            canvas.drawRoundRect(RectF(sx + bar * 13f, wy - bh, sx + bar * 13f + 8f, wy), 2f, 2f, desktopPaint)
+            bar++
+        }
+    }
+
+    private fun drawGsiIcon(canvas: Canvas, app: GsiApp, left: Float, top: Float, size: Float) {
+        val s = size
+        val cx = left + s / 2f
+        val cy = top + s / 2f
+        desktopPaint.style = Paint.Style.FILL
+        desktopPaint.shader = null
+        desktopPaint.color = app.bg
+        canvas.drawRoundRect(RectF(left, top, left + s, top + s), s * 0.27f, s * 0.27f, desktopPaint)
+        desktopPaint.color = app.fg
+        desktopPaint.strokeWidth = s * 0.075f
+        desktopPaint.strokeCap = Paint.Cap.ROUND
+        desktopPaint.strokeJoin = Paint.Join.ROUND
+        fun px(n: Float) = cx + n * s
+        fun py(n: Float) = cy + n * s
+        when (app.id) {
+            "phone" -> {
+                val p = android.graphics.Path()
+                p.moveTo(px(-0.24f), py(-0.30f))
+                p.lineTo(px(-0.33f), py(-0.17f))
+                p.quadTo(px(-0.27f), py(0.13f), px(0.05f), py(0.31f))
+                p.quadTo(px(0.17f), py(0.37f), px(0.28f), py(0.28f))
+                p.lineTo(px(0.34f), py(0.18f))
+                p.lineTo(px(0.19f), py(0.07f))
+                p.lineTo(px(0.09f), py(0.16f))
+                p.quadTo(px(-0.07f), py(0.06f), px(-0.15f), py(-0.10f))
+                p.lineTo(px(-0.06f), py(-0.21f))
+                p.close()
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawPath(p, desktopPaint)
+            }
+            "messages" -> {
+                canvas.drawRoundRect(RectF(px(-0.31f), py(-0.26f), px(0.31f), py(0.15f)), s * 0.13f, s * 0.13f, desktopPaint)
+                val p = android.graphics.Path()
+                p.moveTo(px(-0.17f), py(0.13f))
+                p.lineTo(px(-0.25f), py(0.32f))
+                p.lineTo(px(0.02f), py(0.15f))
+                p.close()
+                canvas.drawPath(p, desktopPaint)
+                desktopPaint.color = app.bg
+                for (dx in floatArrayOf(-0.13f, 0f, 0.13f)) canvas.drawCircle(px(dx), py(-0.055f), s * 0.04f, desktopPaint)
+            }
+            "contacts" -> {
+                canvas.drawCircle(px(0f), py(-0.12f), s * 0.145f, desktopPaint)
+                canvas.drawArc(RectF(px(-0.31f), py(0.04f), px(0.31f), py(0.48f)), 180f, 180f, true, desktopPaint)
+            }
+            "camera" -> {
+                canvas.drawRoundRect(RectF(px(-0.33f), py(-0.19f), px(0.33f), py(0.25f)), s * 0.09f, s * 0.09f, desktopPaint)
+                canvas.drawRoundRect(RectF(px(-0.13f), py(-0.28f), px(0.11f), py(-0.16f)), s * 0.04f, s * 0.04f, desktopPaint)
+                desktopPaint.style = Paint.Style.STROKE
+                desktopPaint.color = app.bg
+                desktopPaint.strokeWidth = s * 0.06f
+                canvas.drawCircle(px(0f), py(0.03f), s * 0.13f, desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                desktopPaint.color = app.fg
+                canvas.drawCircle(px(0.21f), py(-0.09f), s * 0.03f, desktopPaint)
+            }
+            "gallery" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(RectF(px(-0.30f), py(-0.24f), px(0.30f), py(0.24f)), s * 0.06f, s * 0.06f, desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(px(0.15f), py(-0.11f), s * 0.055f, desktopPaint)
+                val p = android.graphics.Path()
+                p.moveTo(px(-0.24f), py(0.17f))
+                p.lineTo(px(-0.06f), py(-0.04f))
+                p.lineTo(px(0.05f), py(0.09f))
+                p.lineTo(px(0.13f), py(0.01f))
+                p.lineTo(px(0.26f), py(0.17f))
+                p.close()
+                canvas.drawPath(p, desktopPaint)
+            }
+            "clock" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawCircle(cx, cy, s * 0.29f, desktopPaint)
+                canvas.drawLine(cx, cy, cx, py(-0.17f), desktopPaint)
+                canvas.drawLine(cx, cy, px(0.14f), py(0.05f), desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(cx, cy, s * 0.045f, desktopPaint)
+            }
+            "calculator" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(RectF(px(-0.25f), py(-0.30f), px(0.25f), py(0.30f)), s * 0.07f, s * 0.07f, desktopPaint)
+                canvas.drawLine(px(-0.14f), py(-0.16f), px(0.14f), py(-0.16f), desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                for (r in 0..2) for (c in 0..2) {
+                    canvas.drawCircle(px(-0.13f + c * 0.13f), py(-0.01f + r * 0.11f), s * 0.028f, desktopPaint)
+                }
+            }
+            "calendar" -> {
+                desktopPaint.color = app.fg
+                canvas.save()
+                val clip = android.graphics.Path()
+                clip.addRoundRect(RectF(left, top, left + s, top + s), s * 0.27f, s * 0.27f, android.graphics.Path.Direction.CW)
+                canvas.clipPath(clip)
+                canvas.drawRect(left, top, left + s, top + s * 0.27f, desktopPaint)
+                canvas.restore()
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                desktopTextPaint.textSize = s * 0.40f
+                desktopTextPaint.color = 0xFF202124.toInt()
+                canvas.drawText("18", cx, top + s * 0.73f, desktopTextPaint)
+            }
+            "settings" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawCircle(cx, cy, s * 0.17f, desktopPaint)
+                desktopPaint.strokeWidth = s * 0.085f
+                for (i in 0 until 8) {
+                    val a = Math.toRadians((i * 45).toDouble())
+                    canvas.drawLine(
+                        cx + Math.cos(a).toFloat() * s * 0.25f, cy + Math.sin(a).toFloat() * s * 0.25f,
+                        cx + Math.cos(a).toFloat() * s * 0.33f, cy + Math.sin(a).toFloat() * s * 0.33f,
+                        desktopPaint,
+                    )
+                }
+                desktopPaint.strokeWidth = s * 0.075f
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(cx, cy, s * 0.065f, desktopPaint)
+            }
+            "files" -> {
+                canvas.drawRoundRect(RectF(px(-0.32f), py(-0.17f), px(0.32f), py(0.27f)), s * 0.08f, s * 0.08f, desktopPaint)
+                canvas.drawRoundRect(RectF(px(-0.32f), py(-0.27f), px(-0.08f), py(-0.11f)), s * 0.05f, s * 0.05f, desktopPaint)
+            }
+            "music" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawLine(px(-0.13f), py(0.18f), px(-0.13f), py(-0.22f), desktopPaint)
+                canvas.drawLine(px(0.20f), py(0.12f), px(0.20f), py(-0.29f), desktopPaint)
+                canvas.drawLine(px(-0.13f), py(-0.22f), px(0.20f), py(-0.29f), desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(px(-0.21f), py(0.19f), s * 0.085f, desktopPaint)
+                canvas.drawCircle(px(0.12f), py(0.13f), s * 0.085f, desktopPaint)
+            }
+            "browser" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawCircle(cx, cy, s * 0.29f, desktopPaint)
+                canvas.drawOval(RectF(px(-0.13f), py(-0.29f), px(0.13f), py(0.29f)), desktopPaint)
+                canvas.drawLine(px(-0.29f), cy, px(0.29f), cy, desktopPaint)
+            }
+            "recorder" -> {
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawRoundRect(RectF(px(-0.11f), py(-0.31f), px(0.11f), py(0.08f)), s * 0.11f, s * 0.11f, desktopPaint)
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawArc(RectF(px(-0.21f), py(-0.04f), px(0.21f), py(0.27f)), 0f, 180f, false, desktopPaint)
+                canvas.drawLine(cx, py(0.27f), cx, py(0.35f), desktopPaint)
+                canvas.drawLine(px(-0.14f), py(0.35f), px(0.14f), py(0.35f), desktopPaint)
+            }
+            "email" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(RectF(px(-0.31f), py(-0.21f), px(0.31f), py(0.21f)), s * 0.06f, s * 0.06f, desktopPaint)
+                val p = android.graphics.Path()
+                p.moveTo(px(-0.31f), py(-0.19f))
+                p.lineTo(cx, py(0.05f))
+                p.lineTo(px(0.31f), py(-0.19f))
+                canvas.drawPath(p, desktopPaint)
+            }
+            "weather" -> {
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(px(-0.03f), py(-0.03f), s * 0.14f, desktopPaint)
+                desktopPaint.style = Paint.Style.STROKE
+                for (i in 0 until 8) {
+                    val a = Math.toRadians((i * 45).toDouble())
+                    canvas.drawLine(
+                        cx + Math.cos(a).toFloat() * s * 0.22f, cy + Math.sin(a).toFloat() * s * 0.22f,
+                        cx + Math.cos(a).toFloat() * s * 0.32f, cy + Math.sin(a).toFloat() * s * 0.32f,
+                        desktopPaint,
+                    )
+                }
+            }
+            "maps" -> {
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(cx, py(-0.08f), s * 0.17f, desktopPaint)
+                val p = android.graphics.Path()
+                p.moveTo(px(-0.13f), py(0.02f))
+                p.lineTo(cx, py(0.31f))
+                p.lineTo(px(0.13f), py(0.02f))
+                p.close()
+                canvas.drawPath(p, desktopPaint)
+                desktopPaint.color = app.bg
+                canvas.drawCircle(cx, py(-0.08f), s * 0.065f, desktopPaint)
+            }
+            "notes" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(RectF(px(-0.25f), py(-0.29f), px(0.25f), py(0.29f)), s * 0.07f, s * 0.07f, desktopPaint)
+                for (i in 0 until 3) canvas.drawLine(px(-0.14f), py(-0.12f + i * 0.13f), px(0.14f), py(-0.12f + i * 0.13f), desktopPaint)
+            }
+            "radio" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(RectF(px(-0.31f), py(-0.08f), px(0.31f), py(0.27f)), s * 0.07f, s * 0.07f, desktopPaint)
+                canvas.drawLine(px(-0.18f), py(-0.08f), px(0.12f), py(-0.31f), desktopPaint)
+                canvas.drawLine(px(0.06f), py(0.03f), px(0.22f), py(0.03f), desktopPaint)
+                canvas.drawLine(px(0.06f), py(0.14f), px(0.22f), py(0.14f), desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(px(-0.13f), py(0.10f), s * 0.075f, desktopPaint)
+            }
+            "downloads" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawLine(cx, py(-0.27f), cx, py(0.12f), desktopPaint)
+                val p = android.graphics.Path()
+                p.moveTo(px(-0.15f), py(-0.02f))
+                p.lineTo(cx, py(0.13f))
+                p.lineTo(px(0.15f), py(-0.02f))
+                canvas.drawPath(p, desktopPaint)
+                val t = android.graphics.Path()
+                t.moveTo(px(-0.27f), py(0.13f))
+                t.lineTo(px(-0.27f), py(0.28f))
+                t.lineTo(px(0.27f), py(0.28f))
+                t.lineTo(px(0.27f), py(0.13f))
+                canvas.drawPath(t, desktopPaint)
+            }
+            "themes" -> {
+                desktopPaint.style = Paint.Style.STROKE
+                canvas.drawCircle(cx, cy, s * 0.27f, desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                desktopPaint.color = app.bg
+                canvas.drawCircle(px(0.13f), py(0.15f), s * 0.085f, desktopPaint)
+                desktopPaint.color = app.fg
+                canvas.drawCircle(px(-0.10f), py(-0.05f), s * 0.055f, desktopPaint)
+                canvas.drawCircle(px(0.04f), py(-0.12f), s * 0.055f, desktopPaint)
+                canvas.drawCircle(px(0.15f), py(-0.02f), s * 0.055f, desktopPaint)
+            }
+            else -> {
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.textSize = s * 0.36f
+                desktopTextPaint.color = app.fg
+                canvas.drawText(app.label.firstOrNull()?.toString() ?: "G", cx, cy + s * 0.12f, desktopTextPaint)
+            }
+        }
+        desktopPaint.style = Paint.Style.FILL
+        desktopPaint.strokeCap = Paint.Cap.BUTT
+        desktopPaint.strokeJoin = Paint.Join.MITER
+    }
+
+    private fun drawDesktopPageMain(canvas: Canvas, mw: Float, hits: MutableList<DesktopHit>?) {
+        val now = Date()
+        val timeText = SimpleDateFormat("HH:mm", Locale.US).format(now)
+        val dateText = SimpleDateFormat("EEE, MMM d", Locale.US).format(now)
+        desktopTextPaint.textAlign = Paint.Align.CENTER
+        desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        desktopTextPaint.textSize = 150f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText(timeText, mw * 0.5f, 340f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 40f
+        desktopTextPaint.color = 0xFFDADDE8.toInt()
+        canvas.drawText(dateText, mw * 0.5f, 408f, desktopTextPaint)
+
+        desktopPaint.color = 0x30FFFFFF
+        canvas.drawRoundRect(RectF(90f, 462f, mw - 90f, 574f), 56f, 56f, desktopPaint)
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.textSize = 36f
+        desktopTextPaint.color = 0xFFE6E9F2.toInt()
+        canvas.drawText("Search GSI apps", 194f, 532f, desktopTextPaint)
+        desktopPaint.color = 0xFFD8DCE8.toInt()
+        desktopPaint.style = Paint.Style.STROKE
+        desktopPaint.strokeWidth = 5f
+        canvas.drawCircle(138f, 518f, 17f, desktopPaint)
+        canvas.drawLine(150f, 531f, 166f, 547f, desktopPaint)
+        desktopPaint.style = Paint.Style.FILL
+
+        val cols = 4
+        val margin = 80f
+        val cellW = (mw - 2f * margin) / cols
+        val iconSize = minOf(150f, cellW * 0.56f)
+        val gridTop = 690f
+        val rowH = 320f
+        val count = minOf(gsiGrid.size, 16)
+        for (idx in 0 until count) {
+            val row = idx / cols
+            val col = idx % cols
+            val cx = margin + cellW * (col + 0.5f)
+            val topY = gridTop + row * rowH
+            val app = gsiGrid[idx]
+            drawGsiIcon(canvas, app, cx - iconSize / 2f, topY, iconSize)
+            desktopTextPaint.textAlign = Paint.Align.CENTER
+            desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            desktopTextPaint.textSize = 30f
+            desktopTextPaint.color = Color.WHITE
+            canvas.drawText(desktopLabel(app.label, 13), cx, topY + iconSize + 42f, desktopTextPaint)
+            hits?.add(DesktopHit(app, cx - cellW * 0.46f, topY - 12f, cx + cellW * 0.46f, topY + iconSize + 58f))
+        }
+    }
+
+    private fun drawDesktopPageWidgets(canvas: Canvas, mw: Float, hits: MutableList<DesktopHit>?) {
+        val now = Date()
+        // Clock + weather card
+        drawGsiCard(canvas, 80f, 150f, mw - 80f, 590f, 0x26FFFFFF)
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        desktopTextPaint.textSize = 150f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText(SimpleDateFormat("HH:mm", Locale.US).format(now), 140f, 370f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 38f
+        desktopTextPaint.color = 0xFFD5D9E4.toInt()
+        canvas.drawText(SimpleDateFormat("EEEE, MMMM d", Locale.US).format(now), 146f, 465f, desktopTextPaint)
+        desktopTextPaint.textAlign = Paint.Align.RIGHT
+        desktopTextPaint.textSize = 120f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText("+2°", mw - 150f, 350f, desktopTextPaint)
+        desktopTextPaint.textSize = 34f
+        desktopTextPaint.color = 0xFFB8BECC.toInt()
+        canvas.drawText("Moscow · Cloudy", mw - 150f, 430f, desktopTextPaint)
+
+        // Calendar card
+        drawGsiCard(canvas, 80f, 630f, 605f, 1030f, 0x22FFFFFF)
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        desktopTextPaint.textSize = 40f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText("Today", 130f, 705f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        desktopTextPaint.textSize = 110f
+        canvas.drawText(SimpleDateFormat("d", Locale.US).format(now), 130f, 860f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 34f
+        desktopTextPaint.color = 0xFFB8BECC.toInt()
+        canvas.drawText(SimpleDateFormat("MMMM · EEEE", Locale.US).format(now), 130f, 930f, desktopTextPaint)
+        canvas.drawText("No events today", 130f, 985f, desktopTextPaint)
+
+        // System status card
+        drawGsiCard(canvas, 635f, 630f, mw - 80f, 1030f, 0x22FFFFFF)
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        desktopTextPaint.textSize = 40f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText("System status", 685f, 705f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 34f
+        desktopTextPaint.color = 0xFFD5D9E4.toInt()
+        val lines = listOf(
+            "Battery  ${hostBatteryLevel}% · host",
+            "Wi-Fi  ${if (hostWifi == 1) "Connected" else "Off"}",
+            "Mobile  ${if (hostMobile == 1) "Connected" else "Off"}",
+            "GSI apps  ${gsiApps.size} system apps",
+        )
+        var ly = 785f
+        for (line in lines) {
+            canvas.drawText(line, 685f, ly, desktopTextPaint)
+            ly += 62f
+        }
+
+        // Quick GSI shortcuts
+        drawGsiCard(canvas, 80f, 1070f, mw - 80f, 1430f, 0x22FFFFFF)
+        val quickIds = listOf("clock", "calculator", "settings", "files")
+        val cellW = (mw - 160f) / 4f
+        for ((i, id) in quickIds.withIndex()) {
+            val app = gsiApps.firstOrNull { it.id == id } ?: continue
+            val cx = 80f + cellW * (i + 0.5f)
+            val topY = 1125f
+            val size = 128f
+            drawGsiIcon(canvas, app, cx - size / 2f, topY, size)
+            desktopTextPaint.textAlign = Paint.Align.CENTER
+            desktopTextPaint.textSize = 30f
+            desktopTextPaint.color = Color.WHITE
+            canvas.drawText(app.label, cx, topY + size + 40f, desktopTextPaint)
+            hits?.add(DesktopHit(app, cx - cellW * 0.46f, topY - 12f, cx + cellW * 0.46f, topY + size + 55f))
+        }
+
+        // GSI info card
+        drawGsiCard(canvas, 80f, 1470f, mw - 80f, 1790f, 0x1EFFFFFF)
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        desktopTextPaint.textSize = 44f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText("SilverOS GSI", 135f, 1550f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 32f
+        desktopTextPaint.color = 0xFFB8BECC.toInt()
+        canvas.drawText("Android 16 · built-in GSI system apps", 135f, 1615f, desktopTextPaint)
+        canvas.drawText("Host provides only wallpaper, time, battery and network.", 135f, 1675f, desktopTextPaint)
+        canvas.drawText("No host applications or host app data are used.", 135f, 1730f, desktopTextPaint)
+    }
+
+    private fun drawDesktopPageAllApps(canvas: Canvas, mw: Float, hits: MutableList<DesktopHit>?) {
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        desktopTextPaint.textSize = 54f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText("All GSI apps", 80f, 210f, desktopTextPaint)
+        val cols = 4
+        val margin = 70f
+        val cellW = (mw - 2f * margin) / cols
+        val iconSize = 124f
+        val gridTop = 300f
+        val rowH = 258f
+        for ((idx, app) in gsiApps.withIndex()) {
+            val row = idx / cols
+            val col = idx % cols
+            val cx = margin + cellW * (col + 0.5f)
+            val topY = gridTop + row * rowH
+            drawGsiIcon(canvas, app, cx - iconSize / 2f, topY, iconSize)
+            desktopTextPaint.textAlign = Paint.Align.CENTER
+            desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            desktopTextPaint.textSize = 27f
+            desktopTextPaint.color = Color.WHITE
+            canvas.drawText(desktopLabel(app.label, 13), cx, topY + iconSize + 36f, desktopTextPaint)
+            hits?.add(DesktopHit(app, cx - cellW * 0.46f, topY - 10f, cx + cellW * 0.46f, topY + iconSize + 50f))
+        }
+    }
+
     private fun drawDesktop(canvas: Canvas) {
-        ensureDesktopApps()
+        prepareGsiDesktop()
+        canvas.drawColor(Color.rgb(8, 10, 15))
         val mw = (if (mirrorW > 0) mirrorW else MIRROR_MAX_W).toFloat()
         val mh = (if (mirrorH > 0) mirrorH else MIRROR_MAX_H).toFloat()
         val cw = canvas.width.toFloat()
@@ -662,6 +1126,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         if (wp != null) {
             wp.setBounds(0, 0, mw.toInt(), mh.toInt())
             runCatching { wp.draw(canvas) }.onFailure {
+                desktopPaint.color = Color.WHITE
                 desktopPaint.shader = android.graphics.LinearGradient(
                     0f, 0f, 0f, mh,
                     intArrayOf(Color.rgb(24, 29, 43), Color.rgb(11, 17, 29), Color.rgb(5, 8, 16)),
@@ -671,6 +1136,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 desktopPaint.shader = null
             }
         } else {
+            desktopPaint.color = Color.WHITE
             desktopPaint.shader = android.graphics.LinearGradient(
                 0f, 0f, 0f, mh,
                 intArrayOf(Color.rgb(24, 29, 43), Color.rgb(11, 17, 29), Color.rgb(5, 8, 16)),
@@ -679,82 +1145,44 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
             desktopPaint.shader = null
         }
-        desktopPaint.color = 0x40000000
+        desktopPaint.color = 0x44000000
         canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
-
-        val now = Date()
-        val timeText = SimpleDateFormat("HH:mm", Locale.US).format(now)
-        val dateText = SimpleDateFormat("EEE, MMM d", Locale.US).format(now)
-        desktopTextPaint.textAlign = Paint.Align.CENTER
-        desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-        desktopTextPaint.textSize = 150f
-        desktopTextPaint.color = Color.WHITE
-        canvas.drawText(timeText, mw * 0.5f, 340f, desktopTextPaint)
-        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        desktopTextPaint.textSize = 40f
-        desktopTextPaint.color = 0xFFDADDE8.toInt()
-        canvas.drawText(dateText, mw * 0.5f, 408f, desktopTextPaint)
-
-        // Search pill
-        desktopPaint.color = 0x30FFFFFF
-        canvas.drawRoundRect(RectF(90f, 462f, mw - 90f, 574f), 56f, 56f, desktopPaint)
-        desktopTextPaint.textAlign = Paint.Align.LEFT
-        desktopTextPaint.textSize = 36f
-        desktopTextPaint.color = 0xFFE6E9F2.toInt()
-        canvas.drawText("Search apps", 194f, 532f, desktopTextPaint)
-        desktopPaint.color = 0xFFD8DCE8.toInt()
-        desktopPaint.style = Paint.Style.STROKE
-        desktopPaint.strokeWidth = 5f
-        canvas.drawCircle(138f, 518f, 17f, desktopPaint)
-        canvas.drawLine(150f, 531f, 166f, 547f, desktopPaint)
-        desktopPaint.style = Paint.Style.FILL
+        drawHostStatusIcons(canvas, mw)
 
         val hits = ArrayList<DesktopHit>()
-        val cols = 4
-        val margin = 80f
-        val cellW = (mw - 2f * margin) / cols
-        val iconSize = minOf(150f, cellW * 0.56f)
-        val gridTop = 690f
-        val rowH = 320f
-        val count = minOf(gridApps.size, 16)
-        for (idx in 0 until count) {
-            val row = idx / cols
-            val col = idx % cols
-            val cx = margin + cellW * (col + 0.5f)
-            val topY = gridTop + row * rowH
-            val app = gridApps[idx]
-            val left = (cx - iconSize / 2f).toInt()
-            val topI = topY.toInt()
-            app.icon.setBounds(left, topI, (left + iconSize).toInt(), (topI + iconSize).toInt())
-            runCatching { app.icon.draw(canvas) }
-            desktopTextPaint.textAlign = Paint.Align.CENTER
-            desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-            desktopTextPaint.textSize = 30f
-            desktopTextPaint.color = Color.WHITE
-            canvas.drawText(desktopLabel(app.label, 13), cx, topY + iconSize + 42f, desktopTextPaint)
-            hits.add(DesktopHit(app, cx - cellW * 0.46f, topY - 12f, cx + cellW * 0.46f, topY + iconSize + 58f))
+        for (page in 0..2) {
+            val shift = (page - desktopPage) * mw + desktopSwipeOffset
+            if (shift <= -mw || shift >= mw) continue
+            val collect = (page == desktopPage) && kotlin.math.abs(desktopSwipeOffset) < 1f
+            canvas.save()
+            canvas.translate(shift, 0f)
+            when (page) {
+                0 -> drawDesktopPageMain(canvas, mw, if (collect) hits else null)
+                1 -> drawDesktopPageWidgets(canvas, mw, if (collect) hits else null)
+                else -> drawDesktopPageAllApps(canvas, mw, if (collect) hits else null)
+            }
+            canvas.restore()
         }
 
         // Page dots
-        desktopPaint.color = 0xCCFFFFFF.toInt()
-        canvas.drawCircle(mw * 0.5f - 22f, 2112f, 7f, desktopPaint)
-        desktopPaint.color = 0x55FFFFFF
-        canvas.drawCircle(mw * 0.5f, 2112f, 7f, desktopPaint)
-        canvas.drawCircle(mw * 0.5f + 22f, 2112f, 7f, desktopPaint)
+        val dotY = 1988f
+        for (i in 0..2) {
+            desktopPaint.color = if (i == desktopPage) 0xFFFFFFFF.toInt() else 0x55FFFFFF
+            canvas.drawCircle(mw * 0.5f + (i - 1) * 26f, dotY, if (i == desktopPage) 8f else 7f, desktopPaint)
+        }
 
-        // Dock
+        // Dock (fixed across pages)
         desktopPaint.color = 0x33252A3A
         canvas.drawRoundRect(RectF(70f, 2330f, mw - 70f, 2674f), 126f, 126f, desktopPaint)
+        val margin = 80f
+        val cellW = (mw - 2f * margin) / 4f
         val dockIcon = 138f
-        val dockList = dockApps.take(4)
-        for (idx in dockList.indices) {
+        for (idx in gsiDock.indices) {
+            if (idx >= 4) break
             val cx = margin + cellW * (idx + 0.5f)
             val cy = 2498f
-            val app = dockList[idx]
-            val left = (cx - dockIcon / 2f).toInt()
-            val topI = (cy - dockIcon / 2f).toInt()
-            app.icon.setBounds(left, topI, (left + dockIcon).toInt(), (topI + dockIcon).toInt())
-            runCatching { app.icon.draw(canvas) }
+            val app = gsiDock[idx]
+            drawGsiIcon(canvas, app, cx - dockIcon / 2f, cy - dockIcon / 2f, dockIcon)
             hits.add(DesktopHit(app, cx - cellW * 0.46f, cy - dockIcon * 0.65f, cx + cellW * 0.46f, cy + dockIcon * 0.65f))
         }
 
@@ -763,6 +1191,355 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         canvas.drawRoundRect(RectF(mw * 0.5f - 130f, 2728f, mw * 0.5f + 130f, 2742f), 7f, 7f, desktopPaint)
         canvas.restore()
         desktopHits = hits
+    }
+
+    private fun drawGsiCard(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float, fill: Int) {
+        desktopPaint.style = Paint.Style.FILL
+        desktopPaint.color = fill
+        canvas.drawRoundRect(RectF(left, top, right, bottom), 34f, 34f, desktopPaint)
+    }
+
+    private fun drawGsiApp(canvas: Canvas, app: GsiApp) {
+        prepareGsiDesktop()
+        canvas.drawColor(Color.BLACK)
+        val mw = (if (mirrorW > 0) mirrorW else MIRROR_MAX_W).toFloat()
+        val mh = (if (mirrorH > 0) mirrorH else MIRROR_MAX_H).toFloat()
+        val cw = canvas.width.toFloat()
+        val ch = canvas.height.toFloat()
+        val scale = minOf(cw / mw, ch / mh)
+        val dw = mw * scale
+        val dh = mh * scale
+        val ox = (cw - dw) * 0.5f
+        val oy = (ch - dh) * 0.5f
+        canvas.save()
+        canvas.translate(ox, oy)
+        canvas.scale(scale, scale)
+
+        if (app.id == "gallery" && wallpaperDrawable != null) {
+            wallpaperDrawable!!.setBounds(0, 0, mw.toInt(), mh.toInt())
+            runCatching { wallpaperDrawable!!.draw(canvas) }
+            desktopPaint.color = 0x55000000
+            canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
+        } else {
+            val r = (app.bg shr 16) and 0xFF
+            val g = (app.bg shr 8) and 0xFF
+            val b = app.bg and 0xFF
+            val topCol = Color.rgb((r * 0.20f + 10).toInt().coerceIn(0, 255), (g * 0.20f + 12).toInt().coerceIn(0, 255), (b * 0.20f + 18).toInt().coerceIn(0, 255))
+            val botCol = Color.rgb(8, 10, 15)
+            desktopPaint.color = Color.WHITE
+            desktopPaint.shader = android.graphics.LinearGradient(0f, 0f, 0f, mh, topCol, botCol, android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
+            desktopPaint.shader = null
+        }
+        drawHostStatusIcons(canvas, mw)
+
+        // Header: back button + app title
+        desktopPaint.style = Paint.Style.FILL
+        desktopPaint.color = 0x33FFFFFF
+        canvas.drawCircle(112f, 166f, 46f, desktopPaint)
+        desktopPaint.color = Color.WHITE
+        desktopPaint.style = Paint.Style.STROKE
+        desktopPaint.strokeWidth = 7f
+        desktopPaint.strokeCap = Paint.Cap.ROUND
+        desktopPaint.strokeJoin = Paint.Join.ROUND
+        val bp = android.graphics.Path()
+        bp.moveTo(124f, 140f)
+        bp.lineTo(98f, 166f)
+        bp.lineTo(124f, 192f)
+        canvas.drawPath(bp, desktopPaint)
+        desktopPaint.style = Paint.Style.FILL
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        desktopTextPaint.textSize = 56f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText(app.label, 190f, 186f, desktopTextPaint)
+
+        val now = Date()
+        when (app.id) {
+            "clock" -> {
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                desktopTextPaint.textSize = 210f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText(SimpleDateFormat("HH:mm", Locale.US).format(now), mw * 0.5f, 760f, desktopTextPaint)
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 48f
+                desktopTextPaint.color = 0xFFD5D9E4.toInt()
+                canvas.drawText(SimpleDateFormat("EEEE, MMMM d", Locale.US).format(now), mw * 0.5f, 845f, desktopTextPaint)
+                desktopTextPaint.textSize = 34f
+                desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                canvas.drawText("Moscow · GMT+3 · Host timezone", mw * 0.5f, 905f, desktopTextPaint)
+                drawGsiCard(canvas, 100f, 1080f, mw - 100f, 1320f, 0x22FFFFFF)
+                desktopTextPaint.textAlign = Paint.Align.LEFT
+                desktopTextPaint.textSize = 44f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("Alarms", 150f, 1160f, desktopTextPaint)
+                desktopTextPaint.textSize = 32f
+                desktopTextPaint.color = 0xFFB8BECC.toInt()
+                canvas.drawText("No alarms set", 150f, 1250f, desktopTextPaint)
+            }
+            "calculator" -> {
+                drawGsiCard(canvas, 80f, 290f, mw - 80f, 560f, 0x22FFFFFF)
+                desktopTextPaint.textAlign = Paint.Align.RIGHT
+                desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                desktopTextPaint.textSize = 150f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("0", mw - 130f, 500f, desktopTextPaint)
+                val keys = arrayOf(
+                    arrayOf("C", "( )", "%", "÷"),
+                    arrayOf("7", "8", "9", "×"),
+                    arrayOf("4", "5", "6", "−"),
+                    arrayOf("1", "2", "3", "+"),
+                    arrayOf("0", ".", "⌫", "="),
+                )
+                val kLeft = 70f
+                val kTop = 630f
+                val gap = 22f
+                val kw = (mw - 140f - gap * 3f) / 4f
+                val kh = 190f
+                for (r in keys.indices) for (c in keys[r].indices) {
+                    val l = kLeft + c * (kw + gap)
+                    val t = kTop + r * (kh + gap)
+                    val isOp = c == 3 || r == 0
+                    drawGsiCard(canvas, l, t, l + kw, t + kh, if (isOp) 0x333A6EA5 else 0x22FFFFFF)
+                    desktopTextPaint.textAlign = Paint.Align.CENTER
+                    desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                    desktopTextPaint.textSize = 58f
+                    desktopTextPaint.color = Color.WHITE
+                    canvas.drawText(keys[r][c], l + kw / 2f, t + kh / 2f + 20f, desktopTextPaint)
+                }
+            }
+            "settings" -> {
+                val rows = listOf(
+                    "Network & internet" to "Wi-Fi connected",
+                    "Connected devices" to "Bluetooth",
+                    "Apps" to "20 GSI system apps",
+                    "Battery" to "${hostBatteryLevel}% · Host battery",
+                    "Storage" to "64 GB · 18% used",
+                    "Sound & vibration" to "Ring",
+                    "Display" to "60 Hz",
+                    "Wallpaper & style" to "Host wallpaper",
+                    "Security & privacy" to "Protected",
+                    "About phone" to "SilverOS GSI · Android 16",
+                )
+                var y = 280f
+                for ((title, sub) in rows) {
+                    drawGsiCard(canvas, 70f, y, mw - 70f, y + 180f, 0x1EFFFFFF)
+                    desktopTextPaint.textAlign = Paint.Align.LEFT
+                    desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                    desktopTextPaint.textSize = 42f
+                    desktopTextPaint.color = Color.WHITE
+                    canvas.drawText(title, 120f, y + 80f, desktopTextPaint)
+                    desktopTextPaint.textSize = 30f
+                    desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                    canvas.drawText(sub, 120f, y + 136f, desktopTextPaint)
+                    desktopTextPaint.textAlign = Paint.Align.RIGHT
+                    desktopTextPaint.textSize = 46f
+                    desktopTextPaint.color = 0x99FFFFFF.toInt()
+                    canvas.drawText("›", mw - 115f, y + 112f, desktopTextPaint)
+                    y += 200f
+                }
+            }
+            "gallery" -> {
+                desktopPaint.color = 0x66000000
+                canvas.drawRoundRect(RectF(70f, 2360f, mw - 70f, 2610f), 40f, 40f, desktopPaint)
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 44f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("Wallpaper from host", mw * 0.5f, 2460f, desktopTextPaint)
+                desktopTextPaint.textSize = 30f
+                desktopTextPaint.color = 0xFFD0D4DE.toInt()
+                canvas.drawText("GSI gallery · only wallpaper is shared by host", mw * 0.5f, 2530f, desktopTextPaint)
+            }
+            "files" -> {
+                val rows = listOf("Downloads" to "Built-in storage", "Documents" to "Built-in storage", "DCIM" to "Camera", "Pictures" to "Gallery", "Music" to "Audio", "Android" to "System data")
+                var y = 280f
+                for ((title, sub) in rows) {
+                    drawGsiCard(canvas, 70f, y, mw - 70f, y + 180f, 0x1EFFFFFF)
+                    drawGsiIcon(canvas, gsiApps.first { it.id == "files" }, 120f, y + 35f, 110f)
+                    desktopTextPaint.textAlign = Paint.Align.LEFT
+                    desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                    desktopTextPaint.textSize = 42f
+                    desktopTextPaint.color = Color.WHITE
+                    canvas.drawText(title, 270f, y + 85f, desktopTextPaint)
+                    desktopTextPaint.textSize = 30f
+                    desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                    canvas.drawText(sub, 270f, y + 137f, desktopTextPaint)
+                    y += 200f
+                }
+            }
+            "phone" -> {
+                drawGsiCard(canvas, 80f, 290f, mw - 80f, 520f, 0x22FFFFFF)
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                desktopTextPaint.textSize = 96f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("+7 900 000-00-00", mw * 0.5f, 440f, desktopTextPaint)
+                val keys = arrayOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#")
+                val kLeft = 170f
+                val kTop = 620f
+                val kw = 250f
+                val gap = 55f
+                for (i in keys.indices) {
+                    val r = i / 3
+                    val c = i % 3
+                    val cx = kLeft + kw / 2f + c * (kw + gap)
+                    val cy = kTop + 130f + r * 270f
+                    drawGsiCard(canvas, cx - 105f, cy - 105f, cx + 105f, cy + 105f, 0x1EFFFFFF)
+                    desktopTextPaint.textAlign = Paint.Align.CENTER
+                    desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                    desktopTextPaint.textSize = 78f
+                    desktopTextPaint.color = Color.WHITE
+                    canvas.drawText(keys[i], cx, cy + 28f, desktopTextPaint)
+                }
+                drawGsiCard(canvas, mw * 0.5f - 120f, 2220f, mw * 0.5f + 120f, 2460f, 0xFF34A853.toInt())
+                drawGsiIcon(canvas, gsiApps.first { it.id == "phone" }, mw * 0.5f - 65f, 2260f, 130f)
+            }
+            "camera" -> {
+                desktopPaint.color = 0xFF000000.toInt()
+                canvas.drawRoundRect(RectF(60f, 270f, mw - 60f, 1980f), 42f, 42f, desktopPaint)
+                desktopPaint.style = Paint.Style.STROKE
+                desktopPaint.strokeWidth = 4f
+                desktopPaint.color = 0x55FFFFFF
+                for (i in 1..2) {
+                    canvas.drawLine(60f + (mw - 120f) * i / 3f, 270f, 60f + (mw - 120f) * i / 3f, 1980f, desktopPaint)
+                    canvas.drawLine(60f, 270f + 1710f * i / 3f, mw - 60f, 270f + 1710f * i / 3f, desktopPaint)
+                }
+                desktopPaint.color = 0xCCFFFFFF.toInt()
+                canvas.drawCircle(mw * 0.5f, 1125f, 190f, desktopPaint)
+                desktopPaint.style = Paint.Style.FILL
+                canvas.drawCircle(mw * 0.5f, 2260f, 105f, desktopPaint)
+                desktopPaint.color = 0x33FFFFFF
+                canvas.drawCircle(mw * 0.5f - 230f, 2260f, 62f, desktopPaint)
+            }
+            "music" -> {
+                drawGsiCard(canvas, 130f, 330f, mw - 130f, mw - 130f + 200f, app.bg)
+                drawGsiIcon(canvas, app, mw * 0.5f - 170f, 760f, 340f)
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 56f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("No media playing", mw * 0.5f, 1760f, desktopTextPaint)
+                desktopTextPaint.textSize = 32f
+                desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                canvas.drawText("GSI Music · local library", mw * 0.5f, 1825f, desktopTextPaint)
+                desktopPaint.color = 0x33FFFFFF
+                canvas.drawRoundRect(RectF(200f, 2020f, mw - 200f, 2030f), 5f, 5f, desktopPaint)
+                desktopPaint.color = Color.WHITE
+                canvas.drawCircle(340f, 2220f, 52f, desktopPaint)
+                canvas.drawCircle(mw - 340f, 2220f, 52f, desktopPaint)
+                canvas.drawCircle(mw * 0.5f, 2220f, 78f, desktopPaint)
+            }
+            "weather" -> {
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                desktopTextPaint.textSize = 220f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("+2°", mw * 0.5f, 760f, desktopTextPaint)
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 52f
+                canvas.drawText("Moscow", mw * 0.5f, 860f, desktopTextPaint)
+                desktopTextPaint.textSize = 34f
+                desktopTextPaint.color = 0xFFB8BECC.toInt()
+                canvas.drawText("GSI Weather · host timezone", mw * 0.5f, 925f, desktopTextPaint)
+                drawGsiCard(canvas, 90f, 1080f, mw - 90f, 1420f, 0x22FFFFFF)
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.textSize = 38f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("Feels like +1°   ·   Humidity 84%   ·   Wind 3 m/s", mw * 0.5f, 1270f, desktopTextPaint)
+            }
+            "calendar" -> {
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                desktopTextPaint.textSize = 56f
+                desktopTextPaint.color = Color.WHITE
+                val cal = java.util.Calendar.getInstance()
+                canvas.drawText(SimpleDateFormat("MMMM yyyy", Locale.US).format(cal.time), mw * 0.5f, 330f, desktopTextPaint)
+                val days = arrayOf("S", "M", "T", "W", "T", "F", "S")
+                val cell = (mw - 120f) / 7f
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 34f
+                desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                for (c in 0..6) canvas.drawText(days[c], 60f + cell * (c + 0.5f), 450f, desktopTextPaint)
+                val day = cal.clone() as java.util.Calendar
+                day.set(java.util.Calendar.DAY_OF_MONTH, 1)
+                val firstDow = day.get(java.util.Calendar.DAY_OF_WEEK) - 1
+                val maxDay = day.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+                val today = cal.get(java.util.Calendar.DAY_OF_MONTH)
+                desktopTextPaint.textSize = 42f
+                for (d in 1..maxDay) {
+                    val idx = firstDow + d - 1
+                    val r = idx / 7
+                    val c = idx % 7
+                    val cx = 60f + cell * (c + 0.5f)
+                    val cy = 540f + r * 210f
+                    if (d == today) {
+                        desktopPaint.color = app.fg
+                        canvas.drawCircle(cx, cy, 60f, desktopPaint)
+                    }
+                    desktopTextPaint.color = if (d == today) Color.WHITE else 0xFFE8EBF2.toInt()
+                    canvas.drawText(d.toString(), cx, cy + 16f, desktopTextPaint)
+                }
+            }
+            "messages" -> {
+                drawGsiCard(canvas, 80f, 300f, mw - 80f, 560f, 0x22FFFFFF)
+                desktopTextPaint.textAlign = Paint.Align.LEFT
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 46f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText("No messages yet", 140f, 410f, desktopTextPaint)
+                desktopTextPaint.textSize = 32f
+                desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                canvas.drawText("GSI Messages · SMS is not connected in sandbox", 140f, 480f, desktopTextPaint)
+            }
+            "browser" -> {
+                drawGsiCard(canvas, 80f, 300f, mw - 80f, 470f, 0x22FFFFFF)
+                desktopTextPaint.textAlign = Paint.Align.LEFT
+                desktopTextPaint.textSize = 38f
+                desktopTextPaint.color = 0xFFDCE0EA.toInt()
+                canvas.drawText("about:gsi-home", 150f, 400f, desktopTextPaint)
+                val cards = listOf("GSI Start" to "Welcome to the built-in browser", "System info" to "Android 16 · SilverOS GSI", "Local pages" to "No host applications or data")
+                var y = 560f
+                for ((t, sub) in cards) {
+                    drawGsiCard(canvas, 80f, y, mw - 80f, y + 200f, 0x1EFFFFFF)
+                    desktopTextPaint.textSize = 44f
+                    desktopTextPaint.color = Color.WHITE
+                    canvas.drawText(t, 140f, y + 88f, desktopTextPaint)
+                    desktopTextPaint.textSize = 32f
+                    desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                    canvas.drawText(sub, 140f, y + 146f, desktopTextPaint)
+                    y += 220f
+                }
+            }
+            else -> {
+                drawGsiIcon(canvas, app, mw * 0.5f - 150f, 620f, 300f)
+                desktopTextPaint.textAlign = Paint.Align.CENTER
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                desktopTextPaint.textSize = 64f
+                desktopTextPaint.color = Color.WHITE
+                canvas.drawText(app.label, mw * 0.5f, 1080f, desktopTextPaint)
+                desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                desktopTextPaint.textSize = 36f
+                desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                canvas.drawText("GSI system app", mw * 0.5f, 1150f, desktopTextPaint)
+                drawGsiCard(canvas, 110f, 1300f, mw - 110f, 1700f, 0x1EFFFFFF)
+                desktopTextPaint.textSize = 38f
+                desktopTextPaint.color = 0xFFD5D9E4.toInt()
+                canvas.drawText("Built into the SilverOS GSI image.", mw * 0.5f, 1450f, desktopTextPaint)
+                desktopTextPaint.textSize = 32f
+                desktopTextPaint.color = 0xFFAAB0BF.toInt()
+                canvas.drawText("No host applications or host app data are used.", mw * 0.5f, 1530f, desktopTextPaint)
+                desktopTextPaint.textSize = 30f
+                canvas.drawText("Version 16 · System", mw * 0.5f, 1605f, desktopTextPaint)
+            }
+        }
+
+        // GSI gesture navigation pill
+        desktopPaint.style = Paint.Style.FILL
+        desktopPaint.color = 0xCCFFFFFF.toInt()
+        canvas.drawRoundRect(RectF(mw * 0.5f - 130f, 2728f, mw * 0.5f + 130f, 2742f), 7f, 7f, desktopPaint)
+        canvas.restore()
     }
 
     private fun findDesktopHit(x: Float, y: Float): DesktopHit? {
@@ -779,25 +1556,6 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val left = (cw - mw * scale) * 0.5f
         val top = (ch - mh * scale) * 0.5f
         return Pair((x - left) / scale, (y - top) / scale)
-    }
-
-    private fun launchHostApp(app: LauncherApp) {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(app.component)
-        val ok = runCatching {
-            context.startActivity(intent)
-            true
-        }.getOrElse {
-            runCatching {
-                context.startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                true
-            }.getOrDefault(false)
-        }
-        runCatching {
-            File(sfs, "host-desktop-launch.txt").writeText("${System.currentTimeMillis()} ${app.label} ${app.component.flattenToString()} ok=$ok\n")
-        }
-        if (!ok) {
-            runCatching { Toast.makeText(context, "Не удалось открыть ${app.label}", Toast.LENGTH_SHORT).show() }
-        }
     }
 
     private fun refreshGuestFrame() {
@@ -829,7 +1587,8 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val ch = canvas.height
         if (haveMirror) {
             if (desktopActive) {
-                drawDesktop(canvas)
+                val open = openGsiApp
+                if (open != null) drawGsiApp(canvas, open) else drawDesktop(canvas)
                 drawMirror(canvas, clearBackground = false)
             } else {
                 drawMirror(canvas, clearBackground = true)
@@ -870,63 +1629,59 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (desktopActive) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    val p = touchToMirror(event.x, event.y)
-                    val hit = p?.let { findDesktopHit(it.first, it.second) }
-                    desktopDownHit = hit
-                    desktopDownX = event.x
-                    desktopDownY = event.y
-                    desktopPressActive = hit != null
-                    if (hit != null) {
-                        lastTouchX = event.x
-                        lastTouchY = event.y
-                        return true
-                    }
-                }
-                MotionEvent.ACTION_MOVE -> if (desktopPressActive) {
-                    val dx = event.x - desktopDownX
-                    val dy = event.y - desktopDownY
-                    if (dx * dx + dy * dy > 48f * 48f) {
-                        desktopPressActive = false
-                        desktopDownHit = null
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_UP -> if (desktopPressActive) {
-                    val hit = desktopDownHit
-                    val dx = event.x - desktopDownX
-                    val dy = event.y - desktopDownY
-                    desktopPressActive = false
-                    desktopDownHit = null
-                    if (hit != null && dx * dx + dy * dy <= 48f * 48f) {
-                        val p = touchToMirror(event.x, event.y)
-                        if (p != null && findDesktopHit(p.first, p.second)?.app == hit.app) {
-                            launchHostApp(hit.app)
-                        }
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_CANCEL -> if (desktopPressActive) {
-                    desktopPressActive = false
-                    desktopDownHit = null
-                    return true
-                }
+    private fun updateDesktopSwipe(event: MotionEvent) {
+        val p = touchToMirror(event.x, event.y) ?: return
+        val dx = p.first - desktopSwipeStartX
+        val dy = p.second - desktopSwipeStartY
+        desktopSwipeLastX = dx
+        if (!desktopSwipeHorizontal) {
+            if (kotlin.math.abs(dx) > 36f && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
+                desktopSwipeHorizontal = true
+                desktopSwipeMoved = true
+            } else if (kotlin.math.abs(dy) > 36f) {
+                desktopSwipeMoved = true
             }
         }
-        val type = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> 0
-            MotionEvent.ACTION_MOVE -> 1
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 2
-            else -> return true
+        if (desktopSwipeHorizontal) {
+            val mw = (if (mirrorW > 0) mirrorW else MIRROR_MAX_W).toFloat()
+            var off = dx
+            if (desktopPage == 0 && off > 0f) off *= 0.25f
+            if (desktopPage >= 2 && off < 0f) off *= 0.25f
+            off = off.coerceIn(-mw, mw)
+            desktopSwipeOffset = off
+            synchronized(lock) {
+                desktopDirty = true
+                mirrorDirty = true
+            }
         }
-        lastTouchX = event.x
-        lastTouchY = event.y
+    }
+
+    private fun finishDesktopSwipe(commit: Boolean) {
+        if (desktopSwipeHorizontal && commit) {
+            val mw = (if (mirrorW > 0) mirrorW else MIRROR_MAX_W).toFloat()
+            val threshold = mw * 0.16f
+            if (desktopSwipeLastX < -threshold && desktopPage < 2) desktopPage++
+            else if (desktopSwipeLastX > threshold && desktopPage > 0) desktopPage--
+        }
+        desktopSwipeOffset = 0f
+        desktopSwipeTracking = false
+        desktopSwipeHorizontal = false
+        desktopSwipeMoved = false
+        desktopSwipeFromIcon = false
+        desktopPressActive = false
+        desktopDownHit = null
+        synchronized(lock) {
+            desktopDirty = true
+            mirrorDirty = true
+        }
+    }
+
+    private fun enqueueTouch(type: Int, x: Float, y: Float, pressure: Float) {
+        lastTouchX = x
+        lastTouchY = y
         synchronized(lock) {
             touchDirty = true
-            val buf = shared ?: return true
+            val buf = shared ?: return
             runCatching {
                 val head = buf.getInt(INPUT_OFF)
                 val tail = buf.getInt(INPUT_OFF + 4)
@@ -934,14 +1689,194 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 if (next != tail) {
                     val off = INPUT_DATA + head * INPUT_EVENT_SIZE
                     buf.putInt(off, type)
-                    buf.putInt(off + 4, event.x.toInt())
-                    buf.putInt(off + 8, event.y.toInt())
-                    buf.putInt(off + 12, (event.pressure * 65535f).toInt().coerceIn(0, 65535))
+                    buf.putInt(off + 4, x.toInt())
+                    buf.putInt(off + 8, y.toInt())
+                    buf.putInt(off + 12, (pressure * 65535f).toInt().coerceIn(0, 65535))
                     buf.putInt(INPUT_OFF, next)
                 }
             }
         }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (!desktopActive) {
+            val type = when (action) {
+                MotionEvent.ACTION_DOWN -> 0
+                MotionEvent.ACTION_MOVE -> 1
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 2
+                else -> return true
+            }
+            enqueueTouch(type, event.x, event.y, event.pressure)
+            return true
+        }
+        val openApp = openGsiApp
+        if (openApp != null) {
+            if (gsiStatusForwarding) {
+                when (action) {
+                    MotionEvent.ACTION_MOVE -> enqueueTouch(1, event.x, event.y, event.pressure)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        enqueueTouch(2, event.x, event.y, event.pressure)
+                        gsiStatusForwarding = false
+                    }
+                }
+                return true
+            }
+            if (gsiPressActive) {
+                when (action) {
+                    MotionEvent.ACTION_MOVE -> return true
+                    MotionEvent.ACTION_UP -> {
+                        val p = touchToMirror(event.x, event.y)
+                        gsiPressActive = false
+                        if (p != null && p.first in 40f..185f && p.second in 90f..240f) {
+                            openGsiApp = null
+                            synchronized(lock) {
+                                desktopDirty = true
+                                mirrorDirty = true
+                            }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        gsiPressActive = false
+                        return true
+                    }
+                }
+                return true
+            }
+            if (action == MotionEvent.ACTION_DOWN) {
+                val p = touchToMirror(event.x, event.y)
+                if (p != null && p.second >= 84f) {
+                    gsiPressActive = true
+                    gsiDownMirrorX = p.first
+                    gsiDownMirrorY = p.second
+                    return true
+                }
+                // Top status-bar strip: forward to the probe so the AOSP shade can open.
+                gsiStatusForwarding = true
+                enqueueTouch(0, event.x, event.y, event.pressure)
+                return true
+            }
+            return true
+        }
+
+        // Desktop (no GSI app open)
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                val p = touchToMirror(event.x, event.y)
+                val hit = p?.let { findDesktopHit(it.first, it.second) }
+                desktopDownHit = hit
+                desktopDownX = event.x
+                desktopDownY = event.y
+                desktopPressActive = hit != null
+                desktopSwipeFromIcon = hit != null
+                desktopSwipeTracking = true
+                desktopSwipeHorizontal = false
+                desktopSwipeMoved = false
+                desktopSwipeOffset = 0f
+                desktopSwipeStartX = p?.first ?: 0f
+                desktopSwipeStartY = p?.second ?: 0f
+                desktopSwipeLastX = 0f
+                pendingForward = false
+                pendingForwarded = false
+                pendingDownX = event.x
+                pendingDownY = event.y
+                pendingDownPressure = event.pressure
+                if (hit != null) return true
+                // Touches in the status-bar strip go straight to SystemUI.
+                if (p != null && p.second < 84f) {
+                    pendingForward = true
+                    pendingForwarded = true
+                    enqueueTouch(0, event.x, event.y, event.pressure)
+                } else {
+                    pendingForward = true
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!desktopSwipeTracking) return true
+                updateDesktopSwipe(event)
+                if (desktopSwipeHorizontal) {
+                    if (pendingForward && pendingForwarded) {
+                        // Cancel the probe gesture at its original down coordinates.
+                        enqueueTouch(2, pendingDownX, pendingDownY, pendingDownPressure)
+                        pendingForwarded = false
+                    }
+                    return true
+                }
+                if (pendingForward) {
+                    if (pendingForwarded) {
+                        enqueueTouch(1, event.x, event.y, event.pressure)
+                    } else {
+                        val p = touchToMirror(event.x, event.y)
+                        val dy = (p?.second ?: desktopSwipeStartY) - desktopSwipeStartY
+                        if (kotlin.math.abs(dy) > 18f) {
+                            enqueueTouch(0, pendingDownX, pendingDownY, pendingDownPressure)
+                            enqueueTouch(1, event.x, event.y, event.pressure)
+                            pendingForwarded = true
+                        }
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!desktopSwipeTracking) return true
+                updateDesktopSwipe(event)
+                val wasHorizontal = desktopSwipeHorizontal
+                val moved = desktopSwipeMoved
+                val fromIcon = desktopSwipeFromIcon
+                val hit = desktopDownHit
+                val wasForwarded = pendingForwarded
+                val dx = event.x - desktopDownX
+                val dy = event.y - desktopDownY
+                if (wasHorizontal) {
+                    finishDesktopSwipe(commit = true)
+                    if (wasForwarded) enqueueTouch(2, pendingDownX, pendingDownY, pendingDownPressure)
+                } else {
+                    finishDesktopSwipe(commit = false)
+                    if (fromIcon) {
+                        if (hit != null && !moved && dx * dx + dy * dy <= 48f * 48f) {
+                            val p = touchToMirror(event.x, event.y)
+                            if (p != null && findDesktopHit(p.first, p.second)?.app == hit.app) {
+                                openGsiApp = hit.app
+                                synchronized(lock) {
+                                    desktopDirty = true
+                                    mirrorDirty = true
+                                }
+                            }
+                        }
+                    } else if (wasForwarded) {
+                        enqueueTouch(2, event.x, event.y, event.pressure)
+                    }
+                }
+                pendingForward = false
+                pendingForwarded = false
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (!desktopSwipeTracking) return true
+                val wasForwarded = pendingForwarded
+                val fromIcon = desktopSwipeFromIcon
+                finishDesktopSwipe(commit = false)
+                if (wasForwarded && !fromIcon) enqueueTouch(2, pendingDownX, pendingDownY, pendingDownPressure)
+                pendingForward = false
+                pendingForwarded = false
+                return true
+            }
+        }
         return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && desktopActive && openGsiApp != null) {
+            openGsiApp = null
+            synchronized(lock) {
+                desktopDirty = true
+                mirrorDirty = true
+            }
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     companion object {

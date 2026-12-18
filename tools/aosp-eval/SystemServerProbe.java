@@ -741,6 +741,7 @@ public class SystemServerProbe {
     static volatile int gHostStatusSeq = -1;
     static boolean gDemoEntered;
     static long gLastHostStatusLog;
+    static boolean gStatusBarTreeDumped;
     static boolean gHostStatusScheduled;
     static Object gHealthCb;
     static Class<?> gHealthInfoCls;
@@ -1803,7 +1804,28 @@ public class SystemServerProbe {
     static int mirrorForceStatusBar(android.view.View v, int depth) {
         if (v == null || depth > 16) return 0;
         String cn = v.getClass().getName();
-        if (cn.contains("HeadsUp") || cn.contains("Chip") || cn.contains("Button") || cn.contains("TapAgain") || cn.contains("PrivacyChip") || cn.contains("Keyguard") || cn.contains("OngoingCall")) return 0;
+        if (cn.contains("OngoingCall") || cn.contains("CallChip") || cn.contains("CallStatusBar")
+                || cn.contains("ChipBackgroundContainer") || cn.contains("ChipChronometer")
+                || cn.contains("ChipTextView") || cn.contains("ChipDateTimeView")
+                || cn.contains("SecondaryOngoingActivityChip")) {
+            try {
+                if (v.getVisibility() != android.view.View.GONE) { v.setVisibility(android.view.View.GONE); return 1; }
+            } catch (Throwable ig) {}
+            return 0;
+        }
+        if (cn.equals("com.android.systemui.statusbar.policy.Clock")) {
+            try {
+                android.view.ViewParent vp = v.getParent();
+                int pw = vp instanceof android.view.View ? ((android.view.View) vp).getWidth() : 0;
+                int[] loc = new int[2];
+                v.getLocationOnScreen(loc);
+                if (pw > 800 || loc[0] > 300) {
+                    if (v.getVisibility() != android.view.View.GONE) { v.setVisibility(android.view.View.GONE); return 1; }
+                    return 0;
+                }
+            } catch (Throwable ig) {}
+        }
+        if (cn.contains("HeadsUp") || cn.contains("Chip") || cn.contains("Button") || cn.contains("TapAgain") || cn.contains("PrivacyChip") || cn.contains("Keyguard")) return 0;
         int n = 0;
         if (v instanceof android.view.ViewGroup) {
             try {
@@ -1845,6 +1867,13 @@ public class SystemServerProbe {
                     if (psb != null) {
                         int forcedS = mirrorForceStatusBar(psb, 0);
                         System.out.println("SystemServerProbe: ForceShade statusbar forced=" + forcedS);
+                        if (!gStatusBarTreeDumped) {
+                            gStatusBarTreeDumped = true;
+                            StringBuilder vt = new StringBuilder();
+                            mirrorDumpViewTree(vt, psb, 0);
+                            System.out.println("SystemServerProbe: StatusBarTree\n" + vt);
+                            System.out.flush();
+                        }
                         psb.requestLayout(); psb.invalidate();
                     }
                 }
