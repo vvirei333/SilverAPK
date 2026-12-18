@@ -669,6 +669,14 @@ public class SystemServerProbe {
     static boolean gMirrorFailedLogged;
     static java.util.Map<String, Boolean> gMirrorDrawFailLogged = new java.util.HashMap<>();
     static boolean gMirrorScheduled;
+    static volatile boolean gMirrorDirty = true;
+    static volatile long gMirrorLastCaptureNs;
+    static java.util.List<android.view.ViewTreeObserver.OnDrawListener> gMirrorOnDrawListeners = new java.util.ArrayList<>();
+    static android.view.View gInputTarget;
+    static long gInputDownTime;
+    static int gInputLastX, gInputLastY;
+    static int gInputLastType = -1;
+    static boolean gInputScheduled;
 
     static boolean initMirrorBuffer() {
         if (gMirrorBuf != null) return true;
@@ -990,22 +998,14 @@ public class SystemServerProbe {
         try {
             gMirrorCanvas.drawColor(android.graphics.Color.BLACK);
             int drawn = 0;
-            StringBuilder winInfo = new StringBuilder();
             for (MirrorPcWindow win : gMirrorPcWindows) {
                 if (!win.ok || win.bmp == null) continue;
-                long sum = 0; int[] tmp = new int[win.bmp.getWidth() * win.bmp.getHeight()];
-                win.bmp.getPixels(tmp, 0, win.bmp.getWidth(), 0, 0, win.bmp.getWidth(), win.bmp.getHeight());
-                int rgbNZ = 0;
-                for (int pxi : tmp) { if ((pxi & 0x00FFFFFF) != 0) rgbNZ++; }
-                winInfo.append(win.title).append(":rgbNZ=").append(rgbNZ).append(" ");
                 gMirrorCanvas.drawBitmap(win.bmp, (float) win.left, (float) win.top, null);
                 drawn++;
             }
             gMirrorBitmap.getPixels(gMirrorPixels, 0, MIRROR_W, 0, 0, MIRROR_W, MIRROR_H);
-            int nonBlack = 0;
-            for (int pi = 0; pi < gMirrorPixels.length; pi++) if ((gMirrorPixels[pi] & 0x00FFFFFF) != 0) nonBlack++;
             long latencyMs = (System.nanoTime() - gMirrorPcStartNs) / 1000000L;
-            mirrorWriteCurrentFrame(nonBlack, drawn, "pc=" + gMirrorPcOk + "/" + gMirrorPcTotal + " latencyMs=" + latencyMs + " " + winInfo.toString().trim(), t0);
+            mirrorWriteCurrentFrame(-1, drawn, "pc=" + gMirrorPcOk + "/" + gMirrorPcTotal + " latencyMs=" + latencyMs, t0);
         } catch (Throwable t) {
             if (!gMirrorFailedLogged) { gMirrorFailedLogged = true; System.out.println("SystemServerProbe: Mirror PC compose FAIL " + t); t.printStackTrace(System.out); System.out.flush(); }
         }
@@ -1015,6 +1015,9 @@ public class SystemServerProbe {
         if (!initMirrorBuffer()) return;
         long now = System.nanoTime();
         if (gMirrorPcInFlight && now - gMirrorPcStartNs < 1500000000L) return;
+        if (!gMirrorDirty && now - gMirrorLastCaptureNs < 1000000000L) return;
+        gMirrorDirty = false;
+        gMirrorLastCaptureNs = now;
         if (gMirrorPcInFlight) {
             System.out.println("SystemServerProbe: Mirror PC timeout pending=" + gMirrorPcPending + " total=" + gMirrorPcTotal);
             gMirrorPcInFlight = false;
@@ -1464,6 +1467,13 @@ public class SystemServerProbe {
                 try { java.lang.reflect.Field af = findFieldRecursive(roots.get(i), "mWindowAttributes"); title = String.valueOf(((android.view.WindowManager.LayoutParams) af.get(roots.get(i))).getTitle()); } catch (Throwable ig) {}
                 android.view.View v = (android.view.View) views.get(i);
                 System.out.println("SystemServerProbe: ForceShade [" + i + "] " + title + " vis=" + v.getVisibility() + " a=" + v.getAlpha());
+                try {
+                    android.view.ViewTreeObserver.OnDrawListener dl = new android.view.ViewTreeObserver.OnDrawListener() {
+                        @Override public void onDraw() { gMirrorDirty = true; }
+                    };
+                    v.getViewTreeObserver().addOnDrawListener(dl);
+                    gMirrorOnDrawListeners.add(dl);
+                } catch (Throwable ig) {}
                 if (title.contains("StatusBar")) {
                     android.view.View psb = mirrorFindClass(v, "com.android.systemui.statusbar.phone.PhoneStatusBarView", 0);
                     if (psb != null) {
@@ -1477,6 +1487,97 @@ public class SystemServerProbe {
         } catch (Throwable t) { System.out.println("SystemServerProbe: ForceShade FAIL " + t); t.printStackTrace(System.out); }
         System.out.flush();
     }
+    static android.view.View mirrorFindRootView(String titleNeedle) {
+        try {
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            java.lang.reflect.Field sf = wmg.getDeclaredField("sDefaultWindowManager"); sf.setAccessible(true);
+            Object inst = sf.get(null);
+            java.lang.reflect.Field vf = wmg.getDeclaredField("mViews"); vf.setAccessible(true);
+            java.lang.reflect.Field rf = wmg.getDeclaredField("mRoots"); rf.setAccessible(true);
+            java.util.List views = (java.util.List) vf.get(inst);
+            java.util.List roots = (java.util.List) rf.get(inst);
+            for (int i = 0; i < views.size(); i++) {
+                try {
+                    java.lang.reflect.Field af = findFieldRecursive(roots.get(i), "mWindowAttributes");
+                    String title = String.valueOf(((android.view.WindowManager.LayoutParams) af.get(roots.get(i))).getTitle());
+                    if (title.contains(titleNeedle)) return (android.view.View) views.get(i);
+                } catch (Throwable ig) {}
+            }
+        } catch (Throwable ig) {}
+        return null;
+    }
+    static android.view.View chooseHostInputTarget(int x, int y) {
+        android.view.View shade = mirrorFindRootView("NotificationShade");
+        android.view.View status = mirrorFindRootView("StatusBar");
+        if (shade != null && mirrorWindowVisible("NotificationShade")) return shade;
+        int sbH = status == null ? 84 : status.getHeight();
+        if (status != null && y >= 0 && y < sbH) return status;
+        // Fallback to the shade root so a bottom swipe can open the shade even
+        // while its WMS surface is hidden (SystemUI handles the gesture).
+        if (shade != null) return shade;
+        return status;
+    }
+    static void processHostInput() {
+        if (!initMirrorBuffer()) return;
+        try {
+            int head = gMirrorBuf.getInt(0x80000);
+            int tail = gMirrorBuf.getInt(0x80004);
+            if (head == tail) return;
+            int guard = 0;
+            while (tail != head && guard++ < 256) {
+                int off = 0x80010 + tail * 16;
+                int type = gMirrorBuf.getInt(off);
+                int x = gMirrorBuf.getInt(off + 4);
+                int y = gMirrorBuf.getInt(off + 8);
+                int pressure = gMirrorBuf.getInt(off + 12);
+                tail = (tail + 1) % 256;
+                long now = android.os.SystemClock.uptimeMillis();
+                try {
+                    if (type == 0) {
+                        gInputTarget = chooseHostInputTarget(x, y);
+                        gInputDownTime = now;
+                        gInputLastX = x; gInputLastY = y;
+                        if (gInputTarget != null) {
+                            android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0);
+                            ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                            gInputTarget.dispatchTouchEvent(ev);
+                            ev.recycle();
+                        }
+                        if (gInputLastType != 0 || guard < 4) System.out.println("SystemServerProbe: HostInput DOWN x=" + x + " y=" + y + " target=" + (gInputTarget == null ? "null" : gInputTarget.getClass().getSimpleName()));
+                    } else if (type == 1 && gInputTarget != null) {
+                        android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_MOVE, x, y, 0);
+                        ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                        gInputTarget.dispatchTouchEvent(ev);
+                        ev.recycle();
+                        gInputLastX = x; gInputLastY = y;
+                    } else if ((type == 2 || type == 3) && gInputTarget != null) {
+                        android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_UP, gInputLastX, gInputLastY, 0);
+                        ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                        gInputTarget.dispatchTouchEvent(ev);
+                        ev.recycle();
+                        System.out.println("SystemServerProbe: HostInput UP x=" + gInputLastX + " y=" + gInputLastY + " target=" + gInputTarget.getClass().getSimpleName());
+                        gInputTarget = null;
+                    }
+                    gInputLastType = type;
+                } catch (Throwable t) {
+                    System.out.println("SystemServerProbe: HostInput dispatch FAIL type=" + type + " :: " + t);
+                }
+            }
+            gMirrorBuf.putInt(0x80004, tail);
+            System.out.flush();
+        } catch (Throwable t) { }
+    }
+    static void scheduleHostInput() {
+        if (gInputScheduled) return;
+        gInputScheduled = true;
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                try { processHostInput(); } catch (Throwable t) { }
+                h.postDelayed(this, 33L);
+            }
+        }, 800L);
+    }
     static void scheduleMirrorRenderer() {
         if (gMirrorScheduled) return;
         gMirrorScheduled = true;
@@ -1488,10 +1589,11 @@ public class SystemServerProbe {
             h.postDelayed(new Runnable() {
                 @Override public void run() {
                     try { mirrorPcTick(); } catch (Throwable t) { }
-                    h.postDelayed(this, 250L);
+                    h.postDelayed(this, 16L);
                 }
             }, 700L);
-            System.out.println("SystemServerProbe: Mirror renderer scheduled (4 fps)");
+            scheduleHostInput();
+            System.out.println("SystemServerProbe: Mirror renderer scheduled (event-driven, max 60 Hz)");
             System.out.flush();
         } catch (Throwable t) { System.out.println("SystemServerProbe: Mirror schedule FAIL " + t); }
     }

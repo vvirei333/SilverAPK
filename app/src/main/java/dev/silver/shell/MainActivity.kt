@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
         }
         val autostart = intent?.getBooleanExtra("autostart", false) == true
         val initialDisplayFullscreen = intent?.getBooleanExtra("display_fullscreen", false) == true
+        val initialAosp = intent?.getBooleanExtra("aosp", false) == true
         commandRequest.value = intent?.getStringExtra("command")
         val initialCommand = commandRequest.value
         val exportAfterStart = intent?.getBooleanExtra("export_log", false) == true
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
                     initialCommand = commandRequest.value ?: initialCommand,
                     exportAfterStart = exportAfterStart,
                     initialDisplayFullscreen = initialDisplayFullscreen,
+                    initialAosp = initialAosp,
                 )
             }
         }
@@ -161,9 +163,11 @@ fun ShellScreen(
     initialCommand: String? = null,
     exportAfterStart: Boolean = false,
     initialDisplayFullscreen: Boolean = false,
+    initialAosp: Boolean = false,
 ) {
     val context = LocalContext.current
     val running by NativeRuntime.running.collectAsStateWithLifecycle()
+    val aospRunning by NativeRuntime.aospRunning.collectAsStateWithLifecycle()
     val log by NativeRuntime.log.collectAsStateWithLifecycle()
     val session by NativeRuntime.sessionName.collectAsStateWithLifecycle()
     var restrictedNetwork by remember { mutableStateOf(false) }
@@ -235,6 +239,12 @@ fun ShellScreen(
     var displayFullscreen by rememberSaveable { mutableStateOf(initialDisplayFullscreen) }
     val hostActivity = context as? Activity
     BackHandler(enabled = displayFullscreen) { displayFullscreen = false }
+    LaunchedEffect(initialAosp) {
+        if (initialAosp) {
+            NativeRuntime.startAosp(context)
+            displayFullscreen = true
+        }
+    }
     LaunchedEffect(displayFullscreen) {
         val window = hostActivity?.window ?: return@LaunchedEffect
         WindowCompat.setDecorFitsSystemWindows(window, !displayFullscreen)
@@ -407,6 +417,36 @@ fun ShellScreen(
                             Icon(Icons.Rounded.ContentCopy, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("Copy")
+                        }
+                    }
+                }
+            }
+
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        if (aospRunning) "AOSP SystemUI stack running" else "AOSP SystemUI stack stopped",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                NativeRuntime.startAosp(context)
+                                displayFullscreen = true
+                            },
+                            enabled = !aospRunning,
+                        ) {
+                            Text("Start AOSP")
+                        }
+                        FilledTonalButton(
+                            onClick = { NativeRuntime.stopAosp() },
+                            enabled = aospRunning,
+                        ) {
+                            Text("Stop AOSP")
                         }
                     }
                 }

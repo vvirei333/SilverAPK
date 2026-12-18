@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 /**
  * Native, no-VM Silver runtime host.
@@ -34,12 +35,15 @@ object NativeRuntime {
 
     val log = MutableStateFlow<List<String>>(emptyList())
     val running = MutableStateFlow(false)
+    val aospRunning = MutableStateFlow(false)
     val sessionName = MutableStateFlow<String?>(null)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var process: Process? = null
     private var writer: OutputStream? = null
     private var sessionFile: File? = null
+    private var aospProcess: Process? = null
+    private var aospLogThread: Thread? = null
 
     private val ansi = Regex("\u001B(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\u0007]*(?:\u0007|\u001B\\\\)|[()][A-Z0-9])")
 
@@ -244,6 +248,145 @@ object NativeRuntime {
         writer = null
         if (current != null) {
             append("[stop requested]")
+            current.destroy()
+            if (!current.waitFor(500, TimeUnit.MILLISECONDS)) current.destroyForcibly()
+        }
+    }
+
+    private fun stageAospFile(context: Context, assetName: String, target: File, readOnly: Boolean = true) {
+        val part = File(target.parentFile, "$assetName.part")
+        context.assets.open("$ASSET_DIR/$assetName").use { input ->
+            part.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (target.exists()) {
+            target.setWritable(true, true)
+            target.delete()
+        }
+        if (!part.renameTo(target)) error("cannot stage $assetName")
+        target.setReadable(true, false)
+        if (readOnly) target.setWritable(false, false)
+    }
+
+    private fun ensureAospServicesDex(context: Context, dir: File) {
+        val names = listOf("classes2.dex" to "services_classes2.dex", "classes3.dex" to "services_classes3.dex")
+        val need = names.any { (_, outName) -> !File(dir, outName).isFile }
+        if (!need) return
+        val jar = File("/system/framework/services.jar")
+        ZipFile(jar).use { zip ->
+            names.forEach { (entryName, outName) ->
+                val entry = zip.getEntry(entryName) ?: error("services.jar missing $entryName")
+                val target = File(dir, outName)
+                val part = File(dir, "$outName.part")
+                zip.getInputStream(entry).use { input ->
+                    part.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (target.exists()) {
+                    target.setWritable(true, true)
+                    target.delete()
+                }
+                if (!part.renameTo(target)) error("cannot stage $outName")
+            }
+        }
+    }
+
+    /** Stages and starts the real AOSP SystemServer/SystemUI stack in the app
+     *  sandbox via app_process64 (the same probe used on the Realme device). */
+    fun startAosp(context: Context) {
+        if (aospProcess?.isAlive == true) return
+        aospRunning.value = true
+        scope.launch {
+            try {
+                val files = context.filesDir
+                val session = LogWriter.newSession(context)
+                sessionFile = session
+                sessionName.value = session.name
+                LogWriter.header(session, "aosp", "SystemServerProbe")
+                LogWriter.header(session, "package", context.packageName)
+                LogWriter.header(session, "device", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+                append("aosp: staging probe, patches and host stub library")
+                stageAospFile(context, "system_server_probe.dex", File(files, "system_server_probe.dex"))
+                stageAospFile(context, "doublecheck_patch.dex", File(files, "doublecheck_patch.dex"))
+                stageAospFile(context, "sui_patch.dex", File(files, "sui_patch.dex"))
+                stageAospFile(context, "local_bootstrap_stubs.dex", File(files, "local_bootstrap_stubs.dex"))
+                stageAospFile(context, "libsilver_aosp_stubs.so", File(files, "libsilver_aosp_stubs.so"))
+                ensureAospServicesDex(context, files)
+                File(files, "services_classes2.dex").setReadable(true, false)
+                File(files, "services_classes3.dex").setReadable(true, false)
+                File(files, "services_classes2.dex").setWritable(false, false)
+                File(files, "services_classes3.dex").setWritable(false, false)
+                runCatching {
+                    val display = File(files, "root/dev/display")
+                    display.parentFile?.mkdirs()
+                    java.io.RandomAccessFile(display, "rw").use { raf ->
+                        val need = HostSurfaceView.MIRROR_FILE_SIZE.toLong()
+                        if (raf.length() < need) raf.setLength(need)
+                    }
+                }
+                val cp = listOf(
+                    "${files.absolutePath}/system_server_probe.dex",
+                    "/system/framework/services.jar",
+                    "${files.absolutePath}/services_classes2.dex",
+                    "${files.absolutePath}/services_classes3.dex",
+                    "/system/framework/org.lineageos.platform.jar",
+                    "/apex/com.android.configinfrastructure/javalib/service-configinfrastructure.jar",
+                    "/apex/com.android.configinfrastructure/javalib/framework-configinfrastructure.jar",
+                    "/apex/com.android.art/javalib/service-art.jar",
+                    "/apex/com.android.crashrecovery/javalib/service-crashrecovery.jar",
+                    "/apex/com.android.permission/javalib/service-permission.jar",
+                    "/apex/com.android.permission/javalib/framework-permission-s.jar",
+                    "${files.absolutePath}/local_bootstrap_stubs.dex",
+                    "/apex/com.android.adservices/javalib/service-sdksandbox.jar",
+                    "/apex/com.android.adservices/javalib/service-adservices.jar",
+                    "/apex/com.android.ondevicepersonalization/javalib/service-ondevicepersonalization.jar",
+                    "/apex/com.android.appsearch/javalib/service-appsearch.jar",
+                    "/apex/com.android.compos/javalib/service-compos.jar",
+                    "/apex/com.android.media/javalib/service-media-s.jar",
+                    "/apex/com.android.healthfitness/javalib/service-healthfitness.jar",
+                    "/apex/com.android.virt/javalib/service-virtualization.jar",
+                ).joinToString(":")
+                val builder = ProcessBuilder(
+                    "/system/bin/app_process64",
+                    "-Xhidden-api-policy:disabled",
+                    "/system/bin",
+                    "SystemServerProbe",
+                )
+                    .directory(files)
+                    .redirectErrorStream(true)
+                val env = builder.environment()
+                env["NATIVE_LIB_DIR"] = context.applicationInfo.nativeLibraryDir
+                env["PROBE_STUB_LIB"] = File(files, "libsilver_aosp_stubs.so").absolutePath
+                env["ANDROID_DATA"] = files.absolutePath
+                env["CLASSPATH"] = cp
+                val started = builder.start()
+                aospProcess = started
+                append("aosp: started app_process64 SystemServerProbe")
+                val reader = Thread({
+                    runCatching {
+                        started.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                            lines.forEach { line -> append(line) }
+                        }
+                    }.onFailure { append("aosp reader: ${it.message}") }
+                }, "aosp-probe-reader")
+                reader.isDaemon = true
+                aospLogThread = reader
+                reader.start()
+                val code = started.waitFor()
+                append("aosp: probe exited rc=$code")
+            } catch (throwable: Throwable) {
+                append("aosp error: ${throwable.message ?: throwable.javaClass.simpleName}")
+            } finally {
+                aospProcess = null
+                aospRunning.value = false
+            }
+        }
+    }
+
+    fun stopAosp() {
+        val current = aospProcess
+        aospProcess = null
+        aospRunning.value = false
+        if (current != null) {
+            append("aosp: stop requested")
             current.destroy()
             if (!current.waitFor(500, TimeUnit.MILLISECONDS)) current.destroyForcibly()
         }
