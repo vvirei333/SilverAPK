@@ -170,7 +170,8 @@ object NativeRuntime {
                 val display = File(root, "dev/display")
                 display.parentFile?.mkdirs()
                 java.io.RandomAccessFile(display, "rw").use { raf ->
-                    if (raf.length() != 0x100000L) raf.setLength(0x100000L)
+                    val needed = HostSurfaceView.MIRROR_FILE_SIZE.toLong()
+                    if (raf.length() < needed) raf.setLength(needed)
                     raf.seek(0)
                     raf.write(ByteArray(32))
                     for (off in listOf(0x80000L, 0x90000L, 0xA0000L, 0xB0000L)) {

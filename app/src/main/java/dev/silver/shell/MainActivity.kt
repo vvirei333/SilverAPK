@@ -5,7 +5,12 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -84,6 +89,7 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
         val autostart = intent?.getBooleanExtra("autostart", false) == true
+        val initialDisplayFullscreen = intent?.getBooleanExtra("display_fullscreen", false) == true
         commandRequest.value = intent?.getStringExtra("command")
         val initialCommand = commandRequest.value
         val exportAfterStart = intent?.getBooleanExtra("export_log", false) == true
@@ -104,6 +110,7 @@ class MainActivity : ComponentActivity() {
                     autostart = autostart,
                     initialCommand = commandRequest.value ?: initialCommand,
                     exportAfterStart = exportAfterStart,
+                    initialDisplayFullscreen = initialDisplayFullscreen,
                 )
             }
         }
@@ -153,6 +160,7 @@ fun ShellScreen(
     autostart: Boolean = false,
     initialCommand: String? = null,
     exportAfterStart: Boolean = false,
+    initialDisplayFullscreen: Boolean = false,
 ) {
     val context = LocalContext.current
     val running by NativeRuntime.running.collectAsStateWithLifecycle()
@@ -222,6 +230,41 @@ fun ShellScreen(
                     snackbar.showSnackbar("Export failed: ${it.message}")
                 }
         }
+    }
+
+    var displayFullscreen by rememberSaveable { mutableStateOf(initialDisplayFullscreen) }
+    val hostActivity = context as? Activity
+    BackHandler(enabled = displayFullscreen) { displayFullscreen = false }
+    LaunchedEffect(displayFullscreen) {
+        val window = hostActivity?.window ?: return@LaunchedEffect
+        WindowCompat.setDecorFitsSystemWindows(window, !displayFullscreen)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        if (displayFullscreen) {
+            if (Build.VERSION.SDK_INT >= 28) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            }
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+    if (displayFullscreen) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx -> HostSurfaceView(ctx) },
+            )
+        }
+        return
     }
 
     Scaffold(
@@ -370,10 +413,18 @@ fun ShellScreen(
             }
 
             ElevatedCard(Modifier.fillMaxWidth()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxWidth().height(150.dp),
-                    factory = { ctx -> HostSurfaceView(ctx) },
-                )
+                Column {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(150.dp),
+                        factory = { ctx -> HostSurfaceView(ctx) },
+                    )
+                    TextButton(
+                        onClick = { displayFullscreen = true },
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) {
+                        Text("Fullscreen display")
+                    }
+                }
             }
 
             if (restrictedNetwork) {

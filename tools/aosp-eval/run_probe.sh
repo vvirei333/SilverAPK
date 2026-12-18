@@ -1,6 +1,9 @@
 #!/system/bin/sh
 cd /data/user/0/dev.silver.shell/files || exit 2
-export NATIVE_LIB_DIR=/data/app/~~KcXybQiIgPGXZl7rvCEHog==/dev.silver.shell-66rGHcMHwRGGWCYo57rClQ==/lib/arm64
+APK_PATH=$(pm path dev.silver.shell 2>/dev/null | head -n 1 | sed 's/^package://')
+if [ -n "$APK_PATH" ]; then
+  export NATIVE_LIB_DIR=$(dirname "$APK_PATH")/lib/arm64
+fi
 export PROBE_STUB_LIB=$PWD/libsilver_aosp_stubs.so
 export ANDROID_DATA=$PWD
 chmod 444 "$PWD/system_server_probe.dex" "$PWD/local_bootstrap_stubs.dex" "$PWD/services_classes2.dex" "$PWD/services_classes3.dex" "$PWD/doublecheck_patch.dex" "$PWD/sui_patch.dex" 2>/dev/null || true

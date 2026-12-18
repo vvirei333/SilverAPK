@@ -63,6 +63,22 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var guestH = 0
     private var guestPixels = IntArray(0)
     private var bitmap: Bitmap? = null
+    private var mappingSize = 0
+    private var mirrorValid = false
+    private var mirrorW = 0
+    private var mirrorH = 0
+    private var mirrorTileH = 0
+    private var mirrorTileCount = 0
+    private var mirrorStride = 0
+    private var mirrorTileBitmaps: Array<Bitmap?> = emptyArray()
+    private var mirrorTileSeq = IntArray(0)
+    private var mirrorPixels = IntArray(0)
+    private var mirrorLastFrameSeq = -1
+    private var mirrorFrames = 0
+    private var mirrorLastLog = 0L
+    private var mirrorDirty = false
+    private var guestDirty = false
+    private var touchDirty = false
     private var lastTouchX = -1f
     private var lastTouchY = -1f
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -77,10 +93,12 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         isFocusable = true
         runCatching {
             RandomAccessFile(deviceFile, "rw").use { raf ->
-                if (raf.length() < DEVICE_SIZE.toLong()) raf.setLength(DEVICE_SIZE.toLong())
-                shared = raf.channel
-                    .map(FileChannel.MapMode.READ_WRITE, 0, DEVICE_SIZE.toLong())
+                if (raf.length() < MIRROR_FILE_SIZE.toLong()) raf.setLength(MIRROR_FILE_SIZE.toLong())
+                val mapped = raf.channel
+                    .map(FileChannel.MapMode.READ_WRITE, 0, MIRROR_FILE_SIZE.toLong())
                     .order(ByteOrder.LITTLE_ENDIAN)
+                mappingSize = mapped.capacity()
+                shared = mapped
             }
         }
     }
@@ -109,10 +127,23 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         while (running) {
             var canvas: Canvas? = null
             try {
-                canvas = holder.lockCanvas()
-                if (canvas != null) {
-                    drawFrame(canvas)
-                    frame++
+                val shouldDraw = synchronized(lock) {
+                    refreshMirrorFrame()
+                    refreshGuestFrame()
+                    frame == 0L || mirrorDirty || guestDirty || touchDirty
+                }
+                if (shouldDraw) {
+                    canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull()
+                        ?: holder.lockCanvas()
+                    if (canvas != null) {
+                        drawFrame(canvas)
+                        frame++
+                    }
+                    synchronized(lock) {
+                        mirrorDirty = false
+                        guestDirty = false
+                        touchDirty = false
+                    }
                 }
                 processCommands()
                 processAudio()
@@ -125,12 +156,14 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     statusFile.writeText(
                         "state=running size=${width}x${height} frame=$frame " +
                             "dev=${if (shared != null) "mapped" else "missing"} " +
-                            "guest=${guestW}x${guestH} seq=$lastSeq\n",
+                            "guest=${guestW}x${guestH} seq=$lastSeq " +
+                            "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
+                            "mirrorFrames=$mirrorFrames\n",
                     )
                 }
             }
             try {
-                Thread.sleep(50)
+                Thread.sleep(16)
             } catch (_: InterruptedException) {
                 break
             }
@@ -302,6 +335,110 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
+    private fun refreshMirrorFrame() {
+        val buf = shared ?: return
+        if (mappingSize < MIRROR_TILEDATA_OFF) { mirrorValid = false; return }
+        val magic = buf.getInt(MIRROR_MAGIC_OFF)
+        if (magic != MIRROR_MAGIC) { mirrorValid = false; return }
+        val version = buf.getInt(MIRROR_VER_OFF)
+        val w = buf.getInt(MIRROR_W_OFF)
+        val h = buf.getInt(MIRROR_H_OFF)
+        val tileH = buf.getInt(MIRROR_TILEH_OFF)
+        val tileCount = buf.getInt(MIRROR_TILECOUNT_OFF)
+        if (version != MIRROR_VERSION || w <= 0 || h <= 0 || w > MIRROR_MAX_W || h > MIRROR_MAX_H ||
+            tileH <= 0 || tileH > 256 || tileCount <= 0 || tileCount > MIRROR_MAX_TILES
+        ) {
+            mirrorValid = false
+            return
+        }
+        val stride = w * tileH * 4
+        if (stride <= 0 || MIRROR_TILEDATA_OFF + tileCount * stride > mappingSize) {
+            mirrorValid = false
+            return
+        }
+        if (mirrorTileBitmaps.size != tileCount || mirrorW != w || mirrorH != h ||
+            mirrorTileH != tileH || mirrorStride != stride
+        ) {
+            mirrorW = w
+            mirrorH = h
+            mirrorTileH = tileH
+            mirrorTileCount = tileCount
+            mirrorStride = stride
+            mirrorTileBitmaps = arrayOfNulls(tileCount)
+            mirrorTileSeq = IntArray(tileCount)
+            mirrorPixels = IntArray(w * tileH)
+            mirrorLastFrameSeq = -1
+            mirrorValid = true
+        }
+        var changed = false
+        for (i in 0 until tileCount) {
+            val seqOff = MIRROR_TILESEQ_OFF + i * 4
+            val s1 = buf.getInt(seqOff)
+            if ((s1 and 1) != 0 || s1 == mirrorTileSeq[i]) continue
+            val y = i * tileH
+            val rows = minOf(tileH, h - y)
+            if (rows <= 0) continue
+            val need = w * rows
+            if (mirrorPixels.size < need) {
+                val grown = IntArray(need)
+                mirrorPixels.copyInto(grown)
+                mirrorPixels = grown
+            }
+            val tb = buf.duplicate()
+            tb.order(ByteOrder.LITTLE_ENDIAN)
+            tb.position(MIRROR_TILEDATA_OFF + i * stride)
+            tb.asIntBuffer().get(mirrorPixels, 0, need)
+            val s2 = buf.getInt(seqOff)
+            if (s1 != s2 || (s2 and 1) != 0) continue
+            var tileBmp = mirrorTileBitmaps[i]
+            if (tileBmp == null || tileBmp.width != w || tileBmp.height != rows) {
+                tileBmp = Bitmap.createBitmap(w, rows, Bitmap.Config.ARGB_8888)
+                mirrorTileBitmaps[i] = tileBmp
+            }
+            tileBmp.setPixels(mirrorPixels, 0, w, 0, 0, w, rows)
+            mirrorTileSeq[i] = s2
+            changed = true
+        }
+        val fs = buf.getInt(MIRROR_FRAMESEQ_OFF)
+        if (fs != mirrorLastFrameSeq) {
+            mirrorLastFrameSeq = fs
+            mirrorFrames++
+            mirrorDirty = true
+        }
+        if (changed) mirrorDirty = true
+        mirrorValid = true
+        if (changed) {
+            val now = System.nanoTime()
+            if (mirrorLastLog == 0L || now - mirrorLastLog >= 3_000_000_000L) {
+                mirrorLastLog = now
+            }
+        }
+    }
+
+    private fun drawMirror(canvas: Canvas): Boolean {
+        if (!mirrorValid || mirrorW <= 0 || mirrorH <= 0) return false
+        val cw = canvas.width
+        val ch = canvas.height
+        canvas.drawColor(Color.BLACK)
+        val scale = minOf(cw.toFloat() / mirrorW, ch.toFloat() / mirrorH)
+        val dw = mirrorW * scale
+        val dh = mirrorH * scale
+        val left = (cw - dw) * 0.5f
+        val top = (ch - dh) * 0.5f
+        paint.isFilterBitmap = false
+        for (i in 0 until mirrorTileCount) {
+            val bmp = mirrorTileBitmaps.getOrNull(i) ?: continue
+            val y = i * mirrorTileH
+            val rows = minOf(mirrorTileH, mirrorH - y)
+            if (rows <= 0) continue
+            val dst = android.graphics.RectF(
+                left, top + y * scale, left + dw, top + (y + rows) * scale,
+            )
+            canvas.drawBitmap(bmp, null, dst, paint)
+        }
+        return true
+    }
+
     private fun refreshGuestFrame() {
         val buf = shared ?: return
         val w = buf.getInt(0)
@@ -319,12 +456,19 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         slice.asIntBuffer().get(guestPixels, 0, w * h)
         bitmap?.setPixels(guestPixels, 0, w, 0, 0, w, h)
         lastSeq = seq
+        guestDirty = true
     }
 
     private fun drawFrame(canvas: Canvas) {
-        synchronized(lock) { refreshGuestFrame() }
+        var haveMirror: Boolean
+        synchronized(lock) {
+            haveMirror = mirrorValid
+        }
         val cw = canvas.width
         val ch = canvas.height
+        if (haveMirror && drawMirror(canvas)) {
+            // Mirror frame drawn from probe shm tiles.
+        } else {
         canvas.drawColor(Color.rgb(10, 16, 22))
         val bmp = bitmap
         if (bmp != null && lastSeq > 0) {
@@ -348,7 +492,8 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             }
             canvas.drawText("SilverAPK display device frame=$frame (guest seq 0)", 18f, 42f, textPaint)
         }
-        if (lastTouchX >= 0f) {
+        }
+        if (!haveMirror && lastTouchX >= 0f) {
             paint.color = Color.WHITE
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 4f
@@ -369,6 +514,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         lastTouchX = event.x
         lastTouchY = event.y
         synchronized(lock) {
+            touchDirty = true
             val buf = shared ?: return true
             runCatching {
                 val head = buf.getInt(INPUT_OFF)
@@ -389,6 +535,22 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     companion object {
         const val DEVICE_SIZE = 0x100000
+        const val MIRROR_MAGIC = 0x534D4952
+        const val MIRROR_VERSION = 1
+        const val MIRROR_MAGIC_OFF = 0x100000
+        const val MIRROR_VER_OFF = 0x100004
+        const val MIRROR_W_OFF = 0x100008
+        const val MIRROR_H_OFF = 0x10000C
+        const val MIRROR_TILEH_OFF = 0x100010
+        const val MIRROR_TILECOUNT_OFF = 0x100014
+        const val MIRROR_FRAMESEQ_OFF = 0x100018
+        const val MIRROR_TIMESTAMP_OFF = 0x100020
+        const val MIRROR_TILESEQ_OFF = 0x100040
+        const val MIRROR_TILEDATA_OFF = 0x102000
+        const val MIRROR_MAX_W = 1240
+        const val MIRROR_MAX_H = 2772
+        const val MIRROR_MAX_TILES = 44
+        const val MIRROR_FILE_SIZE = 15024128
         const val PIXELS_OFF = 0x100
         const val PIXEL_BYTES = 0x7FF00
         const val INPUT_OFF = 0x80000
