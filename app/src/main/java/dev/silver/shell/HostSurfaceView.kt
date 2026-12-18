@@ -66,6 +66,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         textSize = 28f
     }
     private val lock = Any()
+    var onFullToggle: (() -> Unit)? = null
     private var shared: ByteBuffer? = null
     @Volatile private var running = false
     private var renderThread: Thread? = null
@@ -102,7 +103,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         setShadowLayer(2f, 0f, 0f, Color.BLACK)
     }
     private var perfBgPaint = Paint().apply { color = Color.argb(150, 0, 0, 0) }
-    private var guestReadyFile = File(sfs, "guest-ready").also { runCatching { it.delete() } }
+    private var guestReadyFile = File(sfs, "guest-ready")
     @Volatile private var guestReady = false
     @Volatile private var guestHalted = false
     private var loaderDoneNs = 0L
@@ -293,7 +294,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 }
                 wanted = shouldDraw
                 val nowNs = System.nanoTime()
-                if (shouldDraw && (lastDrawNs == 0L || nowNs - lastDrawNs >= 12_000_000L)) {
+                if (shouldDraw && (lastDrawNs == 0L || nowNs - lastDrawNs >= 8_000_000L)) {
                     synchronized(lock) {
                         mirrorDirty = false
                         guestDirty = false
@@ -821,35 +822,38 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 enqueueNav(when (id) { "BACK" -> 10; "HOME" -> 11; else -> 12 })
             }
             "FULL" -> {
-                hostFullscreen = !hostFullscreen
-                val act = context as? Activity
-                val w = act?.window
-                if (w != null) {
-                    try {
-                        if (android.os.Build.VERSION.SDK_INT >= 30) {
-                            val ic = w.insetsController
-                            if (hostFullscreen) ic?.hide(android.view.WindowInsets.Type.systemBars())
-                            else ic?.show(android.view.WindowInsets.Type.systemBars())
-                        } else {
-                            @Suppress("DEPRECATION")
-                            w.decorView.systemUiVisibility = if (hostFullscreen)
-                                android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
-                                    android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                                    android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                            else 0
-                        }
-                    } catch (_: Throwable) {}
+                val cb = onFullToggle
+                if (cb != null) {
+                    cb()
+                } else {
+                    hostFullscreen = !hostFullscreen
+                    val act = context as? Activity
+                    val w = act?.window
+                    if (w != null) {
+                        try {
+                            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                                val ic = w.insetsController
+                                if (hostFullscreen) ic?.hide(android.view.WindowInsets.Type.systemBars())
+                                else ic?.show(android.view.WindowInsets.Type.systemBars())
+                            } else {
+                                @Suppress("DEPRECATION")
+                                w.decorView.systemUiVisibility = if (hostFullscreen)
+                                    android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+                                        android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                        android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                else 0
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    runCatching { Toast.makeText(context, "Fullscreen ${if (hostFullscreen) "ON" else "OFF"}", Toast.LENGTH_SHORT).show() }
                 }
-                runCatching { Toast.makeText(context, "Fullscreen ${if (hostFullscreen) "ON" else "OFF"}", Toast.LENGTH_SHORT).show() }
             }
             "VOL" -> {
-                runCatching {
-                    val am = context.getSystemService(AudioManager::class.java)
-                    am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                    val cur = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
-                    val max = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1
-                    Toast.makeText(context, "Volume ${(cur * 100 / max.coerceAtLeast(1))}%", Toast.LENGTH_SHORT).show()
+                if (!guestReady || guestHalted) {
+                    runCatching { Toast.makeText(context, "System is booting...", Toast.LENGTH_SHORT).show() }
+                    return
                 }
+                enqueueNav(13)
             }
             "LOCK" -> {
                 locked = !locked

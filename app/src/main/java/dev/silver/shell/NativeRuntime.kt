@@ -44,6 +44,7 @@ object NativeRuntime {
     private var sessionFile: File? = null
     private var aospProcess: Process? = null
     private var aospLogThread: Thread? = null
+    @Volatile private var aospWanted = false
 
     private val ansi = Regex("\u001B(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\u0007]*(?:\u0007|\u001B\\\\)|[()][A-Z0-9])")
 
@@ -292,9 +293,14 @@ object NativeRuntime {
     /** Stages and starts the real AOSP SystemServer/SystemUI stack in the app
      *  sandbox via app_process64 (the same probe used on the Realme device). */
     fun startAosp(context: Context) {
-        if (aospProcess?.isAlive == true) return
+        if (aospProcess?.isAlive == true || aospWanted) return
+        aospWanted = true
         aospRunning.value = true
         scope.launch {
+            var unexpectedRestarts = 0
+            while (aospWanted) {
+            val attemptStartMs = android.os.SystemClock.elapsedRealtime()
+            var exitCode = -1
             try {
                 val files = context.filesDir
                 val session = LogWriter.newSession(context)
@@ -372,18 +378,35 @@ object NativeRuntime {
                 aospLogThread = reader
                 reader.start()
                 val code = started.waitFor()
+                exitCode = code
                 append("aosp: probe exited rc=$code")
                 runCatching { File(files, "root/sfs/guest-ready").delete() }
             } catch (throwable: Throwable) {
                 append("aosp error: ${throwable.message ?: throwable.javaClass.simpleName}")
             } finally {
                 aospProcess = null
-                aospRunning.value = false
             }
+            if (!aospWanted) break
+            val ranMs = android.os.SystemClock.elapsedRealtime() - attemptStartMs
+            if (ranMs > 20000L) unexpectedRestarts = 0
+            unexpectedRestarts++
+            if (unexpectedRestarts > 8) {
+                append("aosp: auto-restart limit reached, halting")
+                aospWanted = false
+                break
+            }
+            append("aosp: probe exited unexpectedly rc=$exitCode after ${ranMs}ms; auto-restart #$unexpectedRestarts in 1.5s")
+            runCatching { File(context.filesDir, "root/sfs/guest-ready").delete() }
+            try { kotlinx.coroutines.delay(1500L) } catch (_: Throwable) {}
+            }
+            aospProcess = null
+            aospWanted = false
+            aospRunning.value = false
         }
     }
 
     fun stopAosp() {
+        aospWanted = false
         val current = aospProcess
         aospProcess = null
         aospRunning.value = false

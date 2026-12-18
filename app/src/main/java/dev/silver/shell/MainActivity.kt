@@ -14,6 +14,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -271,7 +273,7 @@ fun ShellScreen(
         ) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
-                factory = { ctx -> HostSurfaceView(ctx) },
+                factory = { ctx -> HostSurfaceView(ctx).apply { onFullToggle = { displayFullscreen = false } } },
             )
         }
         return
@@ -454,10 +456,32 @@ fun ShellScreen(
 
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column {
-                    AndroidView(
-                        modifier = Modifier.fillMaxWidth().height(150.dp),
-                        factory = { ctx -> HostSurfaceView(ctx) },
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(240.dp),
+                    ) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx -> HostSurfaceView(ctx).apply { onFullToggle = { displayFullscreen = true } } },
+                        )
+                        // PiP overlay: guest keeps running while fullscreen is off; tap preview to expand.
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable { displayFullscreen = true },
+                        )
+                        Text(
+                            "PiP · tap to fullscreen",
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
                     TextButton(
                         onClick = { displayFullscreen = true },
                         modifier = Modifier.padding(horizontal = 8.dp),

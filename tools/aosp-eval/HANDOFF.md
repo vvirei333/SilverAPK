@@ -1,0 +1,76 @@
+# SilverAPK AOSP/GSI guest — handoff notes (2026-12-18)
+
+## Goal / constraints
+- Real crDroid/GSI AOSP stack inside host APK `dev.silver.shell` on Realme `2c0f09d9` (never touch other devices).
+- No flashing / fastboot boot / PC QEMU. Thermal guard: if battery >45 °C stop workloads. Preserve `stay_on_while_plugged_in=15`, `restricted_networking_mode=1`. Device dex/art files loaded by `app_process64` must be mode 444.
+- Desktop/UI must be real GSI Launcher3 (`Launcher3QuickStep` in-process), NOT old custom desktop (`customDesktopEnabled=false`).
+- Reply to user in Russian with real evidence; commit/push intended files to SilverAPK `origin/main`; keep `/tmp/aosp-eval` synced to `tools/aosp-eval`.
+- Do not run synthetic adb taps/swipes while the user is actively testing.
+- Requirements: loading screen → desktop; perf overlay (fps/RAM/frame ms); collapsible floating toolbar (BACK HOME REC FULL VOL LOCK OFF/BOOT); FULL off = keep guest running in PiP terminal, tap PiP preview to return fullscreen; guest volume (not host); guest nav buttons; app drawer + **launching basic apps**; stability (no hangs); ~60 fps (user accepts ~51–53 peak if stable).
+
+## Where things are
+- Probe source (authoritative): `/tmp/aosp-eval/SystemServerProbe.java`; built dex in `ssprobeout/classes.dex`; copied to:
+  - `SilverAPK/app/src/main/assets/silver/system_server_probe.dex`
+  - `SilverAPK/tools/aosp-eval/system_server_probe.dex` + `SystemServerProbe.java`
+- Host Kotlin:
+  - `app/src/main/java/dev/silver/shell/HostSurfaceView.kt` — mirror renderer, loading screen, perf overlay, toolbar, lock, OFF fade, PiP/Full callback.
+  - `app/src/main/java/dev/silver/shell/MainActivity.kt` — terminal Compose UI + fullscreen Compose branch; PiP card is clickable overlay -> fullscreen.
+  - `app/src/main/java/dev/silver/shell/NativeRuntime.kt` — spawns `app_process64 SystemServerProbe`, stages assets, auto-restarts probe on unexpected exit (max 8, backoff 1.5s, resets if ran >20s), clears `sfs/guest-ready` before spawn and on exit.
+- Device logs: `/sdcard/Android/data/dev.silver.shell/files/Documents/logs/silver-*.log` (new session per probe start).
+- Internal status: `adb -s 2c0f09d9 shell 'run-as dev.silver.shell cat files/root/sfs/host-surface.txt'`, `host-actions.txt`, `guest-ready`, `probe.pid`.
+
+## Build/launch commands
+```bash
+cd /tmp/aosp-eval
+JH=/home/silver/.local/silverapk-toolchain/jdk-21.0.13.1+2
+D8=/home/silver/.local/silverapk-toolchain/android-sdk/build-tools/36.0.0/d8
+AJ=/home/silver/.local/silverapk-toolchain/android-sdk/platforms/android-36/android.jar
+$JH/bin/javac -source 17 -target 17 -classpath "$AJ:shadow/stubout" SystemServerProbe.java FakeZygoteProcess.java VirtualUid.java IBinderWrapper.java SuiClassLoader.java
+rm -rf ssprobeout && mkdir ssprobeout
+$D8 --min-api 34 --lib "$AJ" --lib shadow/stubout --output ssprobeout SystemServerProbe*.class FakeZygoteProcess.class VirtualUid.class IBinderWrapper.class SuiClassLoader.class shadow/classes/com/android/server/adb/'AdbService$Lifecycle.class' shadow/classes/com/android/server/usb/'UsbService$Lifecycle.class'
+REPO="/run/media/silver/New Volume/My Projects/SilverAPK"
+cp ssprobeout/classes.dex "$REPO/app/src/main/assets/silver/system_server_probe.dex"
+cp ssprobeout/classes.dex "$REPO/tools/aosp-eval/system_server_probe.dex"
+cp SystemServerProbe.java "$REPO/tools/aosp-eval/SystemServerProbe.java"
+cd "$REPO"; export JAVA_HOME=$JH; export ANDROID_HOME=/home/silver/.local/silverapk-toolchain/android-sdk
+./gradlew :app:assembleDebug --offline -q
+adb -s 2c0f09d9 install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s 2c0f09d9 shell 'settings put global settings_enable_monitor_phantom_procs false; am force-stop dev.silver.shell; am start -n dev.silver.shell/.MainActivity --ez aosp true'
+```
+- If `shadow/stubout` or `shadow/classes` missing, rebuild from `shadow/stub` / `shadow/src` with javac (`-classpath "$AJ"` then `"$AJ:shadow/stubout"`).
+- Boot takes ~60–75 s after launch; wait for `guest-ready` / Launcher in log before judging.
+
+## Bugs found/fixed recently
+- `No data directory found for package android` crash on app drawer: fixed by setting `ActivityThread.currentActivityThread().mInitialApplication = launcher app` after `LoadedApk.makeApplication` (in `startLauncherInProcess`). App drawer now renders real GSI apps (AudioFX, Browser, Calculator, Calendar, Camera, Clock, Contacts, Files, Gallery, Game Space, MatLog, Messaging, Music, Phone, Play Store, Recorder, Sandbox, Settings, Treble, Weather).
+- Probe was SIGKILL'd (`rc=137`) ~117 s after start in every run, causing "guest hangs": root cause = `android.display` thread dies early from `KeyCharacterMap.load(-1)` -> `UnavailableException` (AppLaunchShortcutManager via InputManagerService), and `wmshell.main` dies from released-Surface NPE; uncaught death of monitored handler thread makes system_server Watchdog kill the process ~60 s later. Fix in `keepGuestAwake()` (10 s handler): calls `com.android.server.Watchdog.getInstance().setAllowRestart(false)` + probe power userActivity/wakeUp. VERIFIED in build57: probe started 18:44:42, log `Watchdog allowRestart=false` 18:45:39, ran past old kill time 18:46:39 until force-stopped 18:46:54 (132 s, still logging HostStatus) — no rc=137. Watchdog now only logs, does not kill probe.
+- `ServiceManager` in probe: `activity` proxy swallows `setActivityLocusContext` (was throwing SecurityException in RecentsView `UiThreadHelper`).
+- FULL off PiP bug: every new `HostSurfaceView` constructor deleted `sfs/guest-ready`, so PiP preview (and re-entering fullscreen) showed loading/black and looked like guest was off; fixed by removing the `.also { it.delete() }` in `HostSurfaceView` ctor (NativeRuntime clears marker before spawn/on exit instead). PiP preview now shows live guest; tap on preview overlay in `MainActivity` terminal card sets `displayFullscreen=true`. Verify PiP shows live guest and FULL off/on preserves guest.
+- Note `SurfaceView` fullscreen HostSurfaceView is destroyed when displayFullscreen=false; probe keeps running in background; PiP HostSurfaceView attaches to same shared display.
+
+## In-progress / key open problem: launching apps
+- Real Launcher3 icon taps (even when drawer opens) did not reach `ActivityTaskManager` proxy: tap closed drawer (startActivitySafely state change) but no `ATMS call startActivity` log. Likely deferred launch after state animation or ProxyActivityStarter path; not fully diagnosed.
+- Workaround implemented in build 57 (untested at handoff time):
+  - `processHostInput` ACTION_UP: if tap on Launcher decor (`dist<40`, `<700ms`, no guest active) calls `tryGuestLaunchOnTap(x,y)`.
+  - `findTaggedAppView` traverses Launcher decor children topmost-first using `getLocationOnScreen` and checks view tag class starts with `com.android.launcher3.model.data.` / `shortcuts.` / `widget.` (skips `FolderInfo`).
+  - `tagComponentString` extracts `componentName`/`targetComponent`/`intent.component`/`intent.package`/`packageName`; `PKG:` resolved with `IPackageManager.getLaunchIntentForPackage`.
+  - `launchGuestActivity(spec, incomingIntent)`: resolves ActivityInfo via probe `IPackageManager`, creates data dirs under `ANDROID_DATA/guest_apps/<pkg>`, sets appInfo dataDir/credential/device dirs, gets LoadedApk via `ActivityThread.getPackageInfoNoCheck`, classloader `SuiClassLoader(apkPath, system)` set into LoadedApk.mClassLoader, `makeApplication`, dp context fix, `app.onCreate()`, sets `mInitialApplication` to guest app while open, creates Activity via `Instrumentation.newActivity`, setTheme, callActivityOnCreate/Start/Resume, adds decor as overlay type 2038 title `GuestApp:<pkg>` with MATCH_PARENT size, posts `repairGuestWindowVisibility(title)` at 400/1200 ms (sets policyVisibility=3, drawState=3, performShowLocked, scheduleAnimationLocked, windowFocusChanged(true)).
+  - `chooseHostInputTarget` returns `mirrorFindRootView("GuestApp:")` if guest active. `mirrorZ` default=15 puts GuestApp above Launcher(5) under NotificationShade(20)/StatusBar(30).
+  - `closeGuestActivity` calls pause/stop/destroy, removeViewImmediate, restores `mInitialApplication` to launcher app, goes Launcher NORMAL. BACK/HOME/REC close guest first.
+  - ATMS proxy intercepts any `startActivity*` method with Intent -> calls `launchGuestActivity` and returns int 0/-1 (never forwards to host ATMS).
+- First test of build57 (18:46:09): drawer opened, tap (758,517) found `BubbleTextView tag=AppInfo comp=com.android.calculator2/.Calculator`; `GuestLaunch start` resolved, `Application.onCreate OK pkg=com.android.calculator2 cls=com.android.calculator2.CalculatorApplication`, then failed with `IllegalAccessException` on `ActivityThread.mInstrumentation` (missing setAccessible). FIXED in build58. Build58 user taps on Settings at 18:48:01 reached `GuestLaunch newActivity FAIL java.lang.InstantiationException: com.android.settings.Settings cannot be instantiated`: `.Settings` is an **activity-alias** (crDroid Settings manifest: `<activity-alias name=.Settings targetActivity=com.android.settings.homepage.SettingsHomepageActivity>`). FIXED in build59: `launchGuestActivity` reads `ActivityInfo.targetActivity` via reflection and loads/instantiates the target class. Build59 launched 18:50:29. Retest Calculator + Settings. PiP verified visually in build58: FULL at 18:48:06 -> host-surface size 1144x720 PiP; tapping PiP overlay expanded back to 1240x2772; probe stayed alive. If tag extraction fails, `debugTagFields` logs String/ComponentName/Intent/UserHandle fields of tag; adjust `tagComponentString`. If Activity crash in onCreate, log stack shows why; may need to set `ai.uid=1000` or fix context package info, theme, or choose simpler apps (Calculator first). Also check `launchGuestActivity` `Class<?> appCl2 = (Class<?>) null;` leftover harmless.
+- Known risk: `Application.onCreate` for target app may reference its app context `getSystemService` / permissions; probe AMS proxy returns 0 for check*Permission. If app crashes, log tells.
+
+## FPS
+- Probe mirror: PixelCopy windows, compose worker, 3 slots, `mirrorPcTick` poll 6 ms, input poll 4 ms, host draw cap 8 ms; observed avg render 2–4 ms, write 5–7 ms, latency ~13–20 ms; peak reported by user 51–53 fps during page swipes (logs show 52.9 fps). FPS target ~60; further ideas: reduce poll to 2–4 ms, 4 slots, optimize `mirrorPcCompose` (avoid full bitmap copy / dirty full tiles), reduce host draw cap/busy poll, ensure Watchdog/handler load low. `mirrorPcTick` has bug: `staleRefresh = now - gMirrorLastCaptureNs >= 480ms` is always false because `gMirrorLastCaptureNs=now` was just set. `perf` overlay measures host draw rate when dirty; fps counter decays to 0 when static (normal).
+- Probe `keepGuestAwake` handler runs on main looper every 10 s; cheap.
+
+## Files not yet committed/pushed at handoff time
+- `HostSurfaceView.kt`, `MainActivity.kt`, `NativeRuntime.kt`, probe source/dex (asset + tools), `tools/aosp-eval/PROGRESS.md` maybe older uncommitted changes (README, runtime/skernel, other probes) exist — do NOT blindly commit unrelated user/other work; only stage intended files. Check `git status` in `/run/media/silver/New Volume/My Projects/SilverAPK`.
+- Last pushed commit: `d530cfc` ("runtime: input routing, boot loader, perf overlay, floating toolbar, phantom killer fix"). Builds 54–57 are uncommitted.
+
+## Testing tips
+- `adb -s 2c0f09d9 shell 'input swipe 620 2000 620 600 300'` opens drawer (device 1240x2772); icon grid source coords: columns x≈211/474/758/1030; rows y≈517/877/1237/1597/1957 (Calculator col3,row1; Settings col2,row5). Only test when user not actively touching.
+- Check current top host activity: `adb shell "dumpsys activity activities | grep topResumedActivity"` (host app should stay `dev.silver.shell/.MainActivity`; probe must never forward to host ATMS).
+- Check probe alive: `adb shell "ps -A -o PID,PPID,RSS,NAME | grep -E 'app_process|silver'"`.
+- Host `host-surface.txt` perf `0.0fps` when guest idle is expected; during swipes should be 30–53.
+- Thermal: `adb shell 'dumpsys battery | grep temperature'` (tenths °C); last ~37–39 °C.
