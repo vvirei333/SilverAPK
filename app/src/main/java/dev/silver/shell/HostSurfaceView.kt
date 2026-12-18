@@ -3,7 +3,9 @@ package dev.silver.shell
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.WallpaperManager
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -19,6 +21,10 @@ import android.media.ToneGenerator
 import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.text.TextPaint
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -30,6 +36,9 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Android host shared-memory display + input device.
@@ -90,6 +99,27 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var audioTrack: AudioTrack? = null
     private var audioTotal = 0L
 
+    private data class LauncherApp(val component: ComponentName, val label: String, val icon: Drawable)
+    private data class DesktopHit(val app: LauncherApp, val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    @Volatile private var desktopActive = false
+    private var desktopDirty = false
+    private var desktopAppsLoaded = false
+    private var dockApps: List<LauncherApp> = emptyList()
+    private var gridApps: List<LauncherApp> = emptyList()
+    private var wallpaperDrawable: Drawable? = null
+    @Volatile private var desktopHits: List<DesktopHit> = emptyList()
+    private var desktopLastMinute = -1L
+    private var desktopPressActive = false
+    private var desktopDownHit: DesktopHit? = null
+    private var desktopDownX = 0f
+    private var desktopDownY = 0f
+    private val desktopPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val desktopTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 32f
+    }
+
     init {
         holder.addCallback(this)
         isClickable = true
@@ -135,7 +165,14 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 val shouldDraw = synchronized(lock) {
                     refreshMirrorFrame()
                     refreshGuestFrame()
-                    frame == 0L || mirrorDirty || guestDirty || touchDirty
+                    if (desktopActive) {
+                        val minute = System.currentTimeMillis() / 60000L
+                        if (minute != desktopLastMinute) {
+                            desktopLastMinute = minute
+                            desktopDirty = true
+                        }
+                    }
+                    frame == 0L || mirrorDirty || guestDirty || touchDirty || desktopDirty
                 }
                 if (shouldDraw) {
                     canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull()
@@ -149,6 +186,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                         mirrorDirty = false
                         guestDirty = false
                         touchDirty = false
+                        desktopDirty = false
                     }
                 }
                 processCommands()
@@ -171,7 +209,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                                 "dev=${if (shared != null) "mapped" else "missing"} " +
                                 "guest=${guestW}x${guestH} seq=$lastSeq " +
                                 "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
-                                "mirrorFrames=$mirrorFrames\n",
+                                "mirrorFrames=$mirrorFrames desktop=${if (desktopActive) 1 else 0}\n",
                         )
                     }
                 }
@@ -511,6 +549,12 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             mirrorFrames++
             mirrorDirty = true
         }
+        val desk = buf.getInt(MIRROR_DESKTOP_OFF) == 1
+        if (desk != desktopActive) {
+            desktopActive = desk
+            desktopDirty = true
+            mirrorDirty = true
+        }
         if (changed) mirrorDirty = true
         mirrorValid = true
         if (changed) {
@@ -521,11 +565,11 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
-    private fun drawMirror(canvas: Canvas): Boolean {
+    private fun drawMirror(canvas: Canvas, clearBackground: Boolean = true): Boolean {
         if (!mirrorValid || mirrorW <= 0 || mirrorH <= 0) return false
         val cw = canvas.width
         val ch = canvas.height
-        canvas.drawColor(Color.BLACK)
+        if (clearBackground) canvas.drawColor(Color.BLACK)
         val scale = minOf(cw.toFloat() / mirrorW, ch.toFloat() / mirrorH)
         val dw = mirrorW * scale
         val dh = mirrorH * scale
@@ -543,6 +587,217 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             canvas.drawBitmap(bmp, null, dst, paint)
         }
         return true
+    }
+
+    private fun ensureDesktopApps() {
+        if (desktopAppsLoaded) return
+        desktopAppsLoaded = true
+        try {
+            val pm = context.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = pm.queryIntentActivities(intent, 0)
+            val seen = HashSet<String>()
+            val apps = ArrayList<LauncherApp>()
+            for (ri in resolved) {
+                val ai = ri.activityInfo ?: continue
+                val comp = ComponentName(ai.packageName, ai.name)
+                val key = comp.flattenToString()
+                if (!seen.add(key)) continue
+                if (comp.packageName == context.packageName) continue
+                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(comp.packageName)
+                val icon = runCatching { ri.loadIcon(pm) }.getOrNull() ?: continue
+                apps.add(LauncherApp(comp, label, icon))
+            }
+            apps.sortBy { it.label.lowercase(Locale.getDefault()) }
+            val preferred = listOf(
+                "com.android.dialer", "com.google.android.dialer",
+                "com.android.messaging", "com.google.android.apps.messaging",
+                "com.android.chrome", "org.mozilla.firefox", "com.android.browser",
+                "com.android.camera2", "com.android.camera", "com.android.deskclock",
+                "com.android.gallery3d", "com.google.android.apps.photos",
+            )
+            val dock = ArrayList<LauncherApp>()
+            for (pkg in preferred) {
+                if (dock.size >= 4) break
+                val found = apps.firstOrNull { it.component.packageName == pkg } ?: continue
+                if (dock.none { it.component == found.component }) dock.add(found)
+            }
+            for (app in apps) {
+                if (dock.size >= 4) break
+                if (dock.none { it.component == app.component }) dock.add(app)
+            }
+            dockApps = dock
+            gridApps = apps.filter { a -> dock.none { it.component == a.component } }.take(20)
+            wallpaperDrawable = runCatching { WallpaperManager.getInstance(context).drawable }.getOrNull()
+            runCatching {
+                File(sfs, "host-desktop.txt").writeText(
+                    "apps=${apps.size} dock=${dock.joinToString(",") { it.component.packageName }} " +
+                        "grid=${gridApps.joinToString(",") { it.component.packageName }}\n",
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun desktopLabel(label: String, maxChars: Int): String {
+        return if (label.length <= maxChars) label else label.substring(0, maxChars - 1) + "…"
+    }
+
+    private fun drawDesktop(canvas: Canvas) {
+        ensureDesktopApps()
+        val mw = (if (mirrorW > 0) mirrorW else MIRROR_MAX_W).toFloat()
+        val mh = (if (mirrorH > 0) mirrorH else MIRROR_MAX_H).toFloat()
+        val cw = canvas.width.toFloat()
+        val ch = canvas.height.toFloat()
+        val scale = minOf(cw / mw, ch / mh)
+        val dw = mw * scale
+        val dh = mh * scale
+        val ox = (cw - dw) * 0.5f
+        val oy = (ch - dh) * 0.5f
+        canvas.save()
+        canvas.translate(ox, oy)
+        canvas.scale(scale, scale)
+
+        val wp = wallpaperDrawable
+        if (wp != null) {
+            wp.setBounds(0, 0, mw.toInt(), mh.toInt())
+            runCatching { wp.draw(canvas) }.onFailure {
+                desktopPaint.shader = android.graphics.LinearGradient(
+                    0f, 0f, 0f, mh,
+                    intArrayOf(Color.rgb(24, 29, 43), Color.rgb(11, 17, 29), Color.rgb(5, 8, 16)),
+                    floatArrayOf(0f, 0.55f, 1f), android.graphics.Shader.TileMode.CLAMP,
+                )
+                canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
+                desktopPaint.shader = null
+            }
+        } else {
+            desktopPaint.shader = android.graphics.LinearGradient(
+                0f, 0f, 0f, mh,
+                intArrayOf(Color.rgb(24, 29, 43), Color.rgb(11, 17, 29), Color.rgb(5, 8, 16)),
+                floatArrayOf(0f, 0.55f, 1f), android.graphics.Shader.TileMode.CLAMP,
+            )
+            canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
+            desktopPaint.shader = null
+        }
+        desktopPaint.color = 0x40000000
+        canvas.drawRect(0f, 0f, mw, mh, desktopPaint)
+
+        val now = Date()
+        val timeText = SimpleDateFormat("HH:mm", Locale.US).format(now)
+        val dateText = SimpleDateFormat("EEE, MMM d", Locale.US).format(now)
+        desktopTextPaint.textAlign = Paint.Align.CENTER
+        desktopTextPaint.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        desktopTextPaint.textSize = 150f
+        desktopTextPaint.color = Color.WHITE
+        canvas.drawText(timeText, mw * 0.5f, 340f, desktopTextPaint)
+        desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        desktopTextPaint.textSize = 40f
+        desktopTextPaint.color = 0xFFDADDE8.toInt()
+        canvas.drawText(dateText, mw * 0.5f, 408f, desktopTextPaint)
+
+        // Search pill
+        desktopPaint.color = 0x30FFFFFF
+        canvas.drawRoundRect(RectF(90f, 462f, mw - 90f, 574f), 56f, 56f, desktopPaint)
+        desktopTextPaint.textAlign = Paint.Align.LEFT
+        desktopTextPaint.textSize = 36f
+        desktopTextPaint.color = 0xFFE6E9F2.toInt()
+        canvas.drawText("Search apps", 194f, 532f, desktopTextPaint)
+        desktopPaint.color = 0xFFD8DCE8.toInt()
+        desktopPaint.style = Paint.Style.STROKE
+        desktopPaint.strokeWidth = 5f
+        canvas.drawCircle(138f, 518f, 17f, desktopPaint)
+        canvas.drawLine(150f, 531f, 166f, 547f, desktopPaint)
+        desktopPaint.style = Paint.Style.FILL
+
+        val hits = ArrayList<DesktopHit>()
+        val cols = 4
+        val margin = 80f
+        val cellW = (mw - 2f * margin) / cols
+        val iconSize = minOf(150f, cellW * 0.56f)
+        val gridTop = 690f
+        val rowH = 320f
+        val count = minOf(gridApps.size, 16)
+        for (idx in 0 until count) {
+            val row = idx / cols
+            val col = idx % cols
+            val cx = margin + cellW * (col + 0.5f)
+            val topY = gridTop + row * rowH
+            val app = gridApps[idx]
+            val left = (cx - iconSize / 2f).toInt()
+            val topI = topY.toInt()
+            app.icon.setBounds(left, topI, (left + iconSize).toInt(), (topI + iconSize).toInt())
+            runCatching { app.icon.draw(canvas) }
+            desktopTextPaint.textAlign = Paint.Align.CENTER
+            desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            desktopTextPaint.textSize = 30f
+            desktopTextPaint.color = Color.WHITE
+            canvas.drawText(desktopLabel(app.label, 13), cx, topY + iconSize + 42f, desktopTextPaint)
+            hits.add(DesktopHit(app, cx - cellW * 0.46f, topY - 12f, cx + cellW * 0.46f, topY + iconSize + 58f))
+        }
+
+        // Page dots
+        desktopPaint.color = 0xCCFFFFFF.toInt()
+        canvas.drawCircle(mw * 0.5f - 22f, 2112f, 7f, desktopPaint)
+        desktopPaint.color = 0x55FFFFFF
+        canvas.drawCircle(mw * 0.5f, 2112f, 7f, desktopPaint)
+        canvas.drawCircle(mw * 0.5f + 22f, 2112f, 7f, desktopPaint)
+
+        // Dock
+        desktopPaint.color = 0x33252A3A
+        canvas.drawRoundRect(RectF(70f, 2330f, mw - 70f, 2674f), 126f, 126f, desktopPaint)
+        val dockIcon = 138f
+        val dockList = dockApps.take(4)
+        for (idx in dockList.indices) {
+            val cx = margin + cellW * (idx + 0.5f)
+            val cy = 2498f
+            val app = dockList[idx]
+            val left = (cx - dockIcon / 2f).toInt()
+            val topI = (cy - dockIcon / 2f).toInt()
+            app.icon.setBounds(left, topI, (left + dockIcon).toInt(), (topI + dockIcon).toInt())
+            runCatching { app.icon.draw(canvas) }
+            hits.add(DesktopHit(app, cx - cellW * 0.46f, cy - dockIcon * 0.65f, cx + cellW * 0.46f, cy + dockIcon * 0.65f))
+        }
+
+        // Gesture navigation pill
+        desktopPaint.color = 0xCCFFFFFF.toInt()
+        canvas.drawRoundRect(RectF(mw * 0.5f - 130f, 2728f, mw * 0.5f + 130f, 2742f), 7f, 7f, desktopPaint)
+        canvas.restore()
+        desktopHits = hits
+    }
+
+    private fun findDesktopHit(x: Float, y: Float): DesktopHit? {
+        return desktopHits.firstOrNull { x >= it.left && x <= it.right && y >= it.top && y <= it.bottom }
+    }
+
+    private fun touchToMirror(x: Float, y: Float): Pair<Float, Float>? {
+        val mw = (if (mirrorW > 0) mirrorW else MIRROR_MAX_W).toFloat()
+        val mh = (if (mirrorH > 0) mirrorH else MIRROR_MAX_H).toFloat()
+        val cw = width.toFloat()
+        val ch = height.toFloat()
+        if (cw <= 0f || ch <= 0f) return null
+        val scale = minOf(cw / mw, ch / mh)
+        val left = (cw - mw * scale) * 0.5f
+        val top = (ch - mh * scale) * 0.5f
+        return Pair((x - left) / scale, (y - top) / scale)
+    }
+
+    private fun launchHostApp(app: LauncherApp) {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(app.component)
+        val ok = runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrElse {
+            runCatching {
+                context.startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+        }
+        runCatching {
+            File(sfs, "host-desktop-launch.txt").writeText("${System.currentTimeMillis()} ${app.label} ${app.component.flattenToString()} ok=$ok\n")
+        }
+        if (!ok) {
+            runCatching { Toast.makeText(context, "Не удалось открыть ${app.label}", Toast.LENGTH_SHORT).show() }
+        }
     }
 
     private fun refreshGuestFrame() {
@@ -572,8 +827,13 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
         val cw = canvas.width
         val ch = canvas.height
-        if (haveMirror && drawMirror(canvas)) {
-            // Mirror frame drawn from probe shm tiles.
+        if (haveMirror) {
+            if (desktopActive) {
+                drawDesktop(canvas)
+                drawMirror(canvas, clearBackground = false)
+            } else {
+                drawMirror(canvas, clearBackground = true)
+            }
         } else {
         canvas.drawColor(Color.rgb(10, 16, 22))
         val bmp = bitmap
@@ -611,6 +871,51 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (desktopActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val p = touchToMirror(event.x, event.y)
+                    val hit = p?.let { findDesktopHit(it.first, it.second) }
+                    desktopDownHit = hit
+                    desktopDownX = event.x
+                    desktopDownY = event.y
+                    desktopPressActive = hit != null
+                    if (hit != null) {
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> if (desktopPressActive) {
+                    val dx = event.x - desktopDownX
+                    val dy = event.y - desktopDownY
+                    if (dx * dx + dy * dy > 48f * 48f) {
+                        desktopPressActive = false
+                        desktopDownHit = null
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> if (desktopPressActive) {
+                    val hit = desktopDownHit
+                    val dx = event.x - desktopDownX
+                    val dy = event.y - desktopDownY
+                    desktopPressActive = false
+                    desktopDownHit = null
+                    if (hit != null && dx * dx + dy * dy <= 48f * 48f) {
+                        val p = touchToMirror(event.x, event.y)
+                        if (p != null && findDesktopHit(p.first, p.second)?.app == hit.app) {
+                            launchHostApp(hit.app)
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> if (desktopPressActive) {
+                    desktopPressActive = false
+                    desktopDownHit = null
+                    return true
+                }
+            }
+        }
         val type = when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> 0
             MotionEvent.ACTION_MOVE -> 1
@@ -652,6 +957,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         const val MIRROR_FRAMESEQ_OFF = 0x100018
         const val MIRROR_TIMESTAMP_OFF = 0x100020
         const val MIRROR_TILESEQ_OFF = 0x100040
+        const val MIRROR_DESKTOP_OFF = 0x1000F0
         const val MIRROR_TILEDATA_OFF = 0x102000
         const val MIRROR_MAX_W = 1240
         const val MIRROR_MAX_H = 2772

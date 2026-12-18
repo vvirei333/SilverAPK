@@ -230,12 +230,56 @@ public class SystemServerProbe {
             }
         }
     }
+    static volatile boolean gAlarmCallbackInstalled;
+    static void installAlarmCallback(Object ams) {
+        if (gAlarmCallbackInstalled) return;
+        try {
+            java.lang.reflect.Field hf = findFieldRecursive(ams, "mHandler");
+            if (hf == null) return;
+            final Object handlerObj = hf.get(ams);
+            if (handlerObj == null) return;
+            java.lang.reflect.Field cf = null;
+            for (Class<?> c = android.os.Handler.class; c != null && cf == null; c = c.getSuperclass()) {
+                try { cf = c.getDeclaredField("mCallback"); } catch (Throwable ig) {}
+            }
+            if (cf == null) { System.out.println("SystemServerProbe: alarmCallback mCallback field missing"); return; }
+            cf.setAccessible(true);
+            final java.lang.reflect.Method hm = findMethodRecursive(handlerObj.getClass(), "handleMessage", android.os.Message.class);
+            if (hm == null) { System.out.println("SystemServerProbe: alarmCallback handleMessage missing"); return; }
+            Class<?> cbIface = Class.forName("android.os.Handler$Callback");
+            Object proxy = java.lang.reflect.Proxy.newProxyInstance(cbIface.getClassLoader(), new Class<?>[]{cbIface}, new java.lang.reflect.InvocationHandler() {
+                @Override public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                    String mn = method.getName();
+                    if (mn.equals("handleMessage") && args != null && args.length == 1) {
+                        try {
+                            hm.invoke(handlerObj, args[0]);
+                        } catch (Throwable t) {
+                            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+                            System.out.println("SystemServerProbe: AlarmHandler swallowed " + c);
+                            System.out.flush();
+                        }
+                        return Boolean.TRUE;
+                    }
+                    if (mn.equals("toString")) return "SilverAlarmHandlerGuard";
+                    if (mn.equals("hashCode")) return System.identityHashCode(proxy);
+                    if (mn.equals("equals")) return proxy == args[0];
+                    return null;
+                }
+            });
+            cf.set(handlerObj, proxy);
+            gAlarmCallbackInstalled = true;
+            System.out.println("SystemServerProbe: alarmCallback installed on " + handlerObj.getClass().getName());
+            System.out.flush();
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: alarmCallback install FAIL " + t);
+        }
+    }
     static void startAlarmMonitor() {
         Thread t = new Thread(() -> {
             int dbg = 0;
-            for (int loop = 0; loop < 4000; loop++) {
+            while (true) {
                 try {
-                    Thread.sleep(10L);
+                    Thread.sleep(100L);
                     IBinder ab = gLocal == null ? null : gLocal.get("alarm");
                     if (ab == null) continue;
                     Object ams = ab;
@@ -258,6 +302,7 @@ public class SystemServerProbe {
                         dbg++;
                         System.out.println("SystemServerProbe: alarmMonitor binder=" + ab.getClass().getName() + " ams=" + ams.getClass().getName());
                     }
+                    if (!gAlarmCallbackInstalled) installAlarmCallback(ams);
                     synchronized (lockObj != null ? lockObj : ams) {
                         for (java.lang.reflect.Field f : ams.getClass().getDeclaredFields()) {
                             if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
@@ -656,6 +701,12 @@ public class SystemServerProbe {
     static final int MIRROR_TILE_COUNT = 44;
     static final int MIRROR_STRIDE = MIRROR_W * MIRROR_TILE_H * 4;
     static final int MIRROR_FILE_SIZE = MIRROR_TILEDATA_OFF + MIRROR_TILE_COUNT * MIRROR_STRIDE;
+    static final int MIRROR_DESKTOP_OFF = 0x1000F0;
+    static final long MIRROR_ALL_TILES_MASK = (1L << MIRROR_TILE_COUNT) - 1L;
+    static final Object gMirrorDrawLock = new Object();
+    static final java.util.Map<String, Integer> gMirrorTitleDrawGen = new java.util.HashMap<>();
+    static final java.util.Map<String, Integer> gMirrorLastCapturedDrawGen = new java.util.HashMap<>();
+    static final java.util.Map<String, android.view.ViewTreeObserver.OnDrawListener> gMirrorDrawListeners = new java.util.HashMap<>();
     static java.io.RandomAccessFile gMirrorRaf;
     static java.nio.MappedByteBuffer gMirrorBuf;
     static android.graphics.Bitmap gMirrorBitmap;
@@ -676,6 +727,8 @@ public class SystemServerProbe {
     static long gInputDownTime;
     static int gInputLastX, gInputLastY;
     static int gInputLastType = -1;
+    static int gInputDownX, gInputDownY;
+    static boolean gInputDownShadeExpanded;
     static volatile int gHostBattLevel = 80;
     static volatile int gHostBattStatus = 2;
     static volatile int gHostBattPlugged = 1;
@@ -727,6 +780,7 @@ public class SystemServerProbe {
         }
     }
 
+    static final java.util.Map<String, Long> gMirrorWinHiddenSince = new java.util.HashMap<>();
     static boolean mirrorWindowVisible(String title) {
         try {
             Class<?> smc = Class.forName("android.os.ServiceManager");
@@ -748,7 +802,13 @@ public class SystemServerProbe {
                 float alpha = af2 != null ? af2.getFloat(o) : 1f;
                 java.lang.reflect.Field hsf = findFieldRecursive(o, "mHasSurface");
                 boolean hasSurf = hsf == null || hsf.getBoolean(o);
-                return hasSurf && !hidden && vis == 0 && alpha > 0.01f;
+                boolean visible = hasSurf && !hidden && vis == 0 && alpha > 0.01f;
+                if (visible) { gMirrorWinHiddenSince.remove(title); return true; }
+                long now = System.nanoTime();
+                Long since = gMirrorWinHiddenSince.get(title);
+                if (since == null) { gMirrorWinHiddenSince.put(title, now); return true; }
+                if (now - since > 250000000L) return false;
+                return true;
             }
         } catch (Throwable t) { }
         return true;
@@ -937,55 +997,6 @@ public class SystemServerProbe {
         } catch (Throwable t) { System.out.println("SystemServerProbe: PC test outer FAIL " + t); }
         System.out.flush();
     }
-    static final class MirrorPcWindow {
-        String title;
-        android.view.View view;
-        android.view.Surface surface;
-        int left, top, w, h;
-        android.graphics.Bitmap bmp;
-        boolean ok;
-    }
-    static boolean gMirrorPcInFlight;
-    static long gMirrorPcStartNs;
-    static long gMirrorPcGen;
-    static int gMirrorPcPending;
-    static int gMirrorPcOk;
-    static int gMirrorPcTotal;
-    static java.util.List<MirrorPcWindow> gMirrorPcWindows = new java.util.ArrayList<>();
-
-    static void mirrorWriteCurrentFrame(int nonBlack, int visibleCount, String extra, long t0) {
-        long t1 = System.nanoTime();
-        for (int tile = 0; tile < MIRROR_TILE_COUNT; tile++) {
-            int y = tile * MIRROR_TILE_H;
-            int rows = Math.min(MIRROR_TILE_H, MIRROR_H - y);
-            int seqOff = MIRROR_TILESEQ_OFF + tile * 4;
-            int seq = gMirrorBuf.getInt(seqOff);
-            gMirrorBuf.putInt(seqOff, seq + 1);
-            java.nio.ByteBuffer tb = gMirrorBuf.duplicate();
-            tb.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            tb.position(MIRROR_TILEDATA_OFF + tile * MIRROR_STRIDE);
-            tb.asIntBuffer().put(gMirrorPixels, y * MIRROR_W, rows * MIRROR_W);
-            gMirrorBuf.putInt(seqOff, seq + 2);
-        }
-        gMirrorFrameSeq++;
-        gMirrorBuf.putInt(MIRROR_TILECOUNT_OFF, MIRROR_TILE_COUNT);
-        gMirrorBuf.putInt(MIRROR_W_OFF, MIRROR_W);
-        gMirrorBuf.putInt(MIRROR_H_OFF, MIRROR_H);
-        gMirrorBuf.putInt(MIRROR_TILEH_OFF, MIRROR_TILE_H);
-        gMirrorBuf.putInt(MIRROR_FRAMESEQ_OFF, gMirrorFrameSeq);
-        gMirrorBuf.putLong(MIRROR_TIMESTAMP_OFF, System.currentTimeMillis());
-        long t2 = System.nanoTime();
-        gMirrorFrames++;
-        gMirrorTotalRenderNs += (t1 - t0);
-        gMirrorTotalWriteNs += (t2 - t1);
-        if (gMirrorLastLogNs == 0 || t2 - gMirrorLastLogNs >= 3000000000L) {
-            int n = gMirrorFrames;
-            System.out.println("SystemServerProbe: Mirror frame=" + gMirrorFrameSeq + " frames=" + n + " visible=" + visibleCount + " nonBlack=" + nonBlack + " renderMs=" + String.format(java.util.Locale.US, "%.1f", (t1 - t0) / 1e6) + " writeMs=" + String.format(java.util.Locale.US, "%.1f", (t2 - t1) / 1e6) + " avgRenderMs=" + String.format(java.util.Locale.US, "%.1f", gMirrorTotalRenderNs / 1e6 / n) + " avgWriteMs=" + String.format(java.util.Locale.US, "%.1f", gMirrorTotalWriteNs / 1e6 / n) + " " + extra);
-            System.out.flush();
-            gMirrorLastLogNs = t2;
-        }
-    }
-
     static android.view.View mirrorFindClass(android.view.View v, String clsName, int depth) {
         if (v == null || depth > 12) return null;
         if (v.getClass().getName().equals(clsName)) return v;
@@ -998,52 +1009,314 @@ public class SystemServerProbe {
         }
         return null;
     }
-    static int[] mirrorSoftwareBitmap(android.view.View v, int w, int h) {
-        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
-        android.graphics.Canvas c = new android.graphics.Canvas(bmp);
-        c.drawColor(android.graphics.Color.BLACK);
-        try { c.save(); v.draw(c); c.restore(); } catch (Throwable t) { System.out.println("SystemServerProbe: Mirror SW draw FAIL " + t); }
-        int[] px = new int[w * h];
-        bmp.getPixels(px, 0, w, 0, 0, w, h);
-        return px;
+    static final class MirrorPcWindow {
+        String title;
+        android.view.View view;
+        android.view.Surface surface;
+        int left, top, w, h;
+        android.graphics.Bitmap bmp;
+        boolean ok;
+        boolean dirty;
     }
-    static void mirrorPcComplete(long gen) {
-        if (gen != gMirrorPcGen) return;
-        gMirrorPcInFlight = false;
-        long t0 = System.nanoTime();
+    static final class MirrorPcSlot {
+        int id;
+        int state; // 0=free, 1=capturing, 2=ready, 3=composing
+        long gen;
+        long configGen;
+        long startNs, doneNs;
+        int pending, ok, total;
+        long dirtyTileMask;
+        java.util.List<MirrorPcWindow> wins = new java.util.ArrayList<>();
+        java.util.Map<String, android.graphics.Bitmap> bmps = new java.util.HashMap<>();
+    }
+    static final int MIRROR_PC_SLOT_COUNT = 3;
+    static final MirrorPcSlot[] gMirrorPcSlots = new MirrorPcSlot[MIRROR_PC_SLOT_COUNT];
+    static final Object gMirrorPcLock = new Object();
+    static final java.util.ArrayDeque<MirrorPcSlot> gMirrorPcReadyQueue = new java.util.ArrayDeque<>();
+    static long gMirrorPcGenNext;
+    static volatile long gMirrorPcConfigGen;
+    static volatile String gMirrorPcWindowSig = "";
+    static boolean gMirrorPcWorkerStarted;
+    static android.graphics.Paint gMirrorComposePaint;
+    static int[] gMirrorPrevPixels;
+    static boolean gMirrorPrevValid;
+    static java.nio.ByteBuffer gMirrorTileWriter;
+    static long gMirrorLogWindowStartNs;
+    static long gMirrorLogWindowFrames;
+    static long gMirrorLogLatencySumMs;
+    static boolean gMirrorLastDesktopMode;
+    static boolean gMirrorLastDesktopModeValid;
+    static int[] gMirrorLayerPixels;
+    static java.nio.ByteBuffer gMirrorPixelsDirect;
+    static java.nio.IntBuffer gMirrorPixelsDirectInt;
+    static java.nio.ByteBuffer gMirrorLayerDirect;
+    static java.nio.IntBuffer gMirrorLayerDirectInt;
+    static android.view.View gMirrorBenchView;
+    static boolean gMirrorBenchActive;
+    static long gMirrorBenchCheckNs;
+    static java.io.File gMirrorBenchFile;
+
+    static void mirrorEnsureDrawListener(final String title, android.view.View v) {
+        if (title == null || title.isEmpty() || v == null) return;
+        synchronized (gMirrorDrawLock) {
+            if (gMirrorDrawListeners.containsKey(title)) return;
+        }
         try {
-            gMirrorCanvas.drawColor(android.graphics.Color.BLACK);
-            int drawn = 0;
-            for (MirrorPcWindow win : gMirrorPcWindows) {
-                if (!win.ok || win.bmp == null) continue;
-                gMirrorCanvas.drawBitmap(win.bmp, (float) win.left, (float) win.top, null);
-                drawn++;
+            android.view.ViewTreeObserver vto = v.getViewTreeObserver();
+            if (vto == null || !vto.isAlive()) return;
+            android.view.ViewTreeObserver.OnDrawListener dl = new android.view.ViewTreeObserver.OnDrawListener() {
+                @Override public void onDraw() {
+                    synchronized (gMirrorDrawLock) {
+                        Integer g = gMirrorTitleDrawGen.get(title);
+                        gMirrorTitleDrawGen.put(title, (g == null ? 0 : g) + 1);
+                    }
+                    gMirrorDirty = true;
+                }
+            };
+            vto.addOnDrawListener(dl);
+            synchronized (gMirrorDrawLock) { gMirrorDrawListeners.put(title, dl); }
+        } catch (Throwable t) { }
+    }
+
+    static void mirrorPcStartWorker() {
+        if (gMirrorPcWorkerStarted) return;
+        gMirrorPcWorkerStarted = true;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                while (true) {
+                    MirrorPcSlot slot;
+                    synchronized (gMirrorPcLock) {
+                        while (gMirrorPcReadyQueue.isEmpty()) {
+                            try { gMirrorPcLock.wait(); } catch (InterruptedException ie) { return; }
+                        }
+                        slot = gMirrorPcReadyQueue.poll();
+                        slot.state = 3;
+                    }
+                    try { mirrorPcCompose(slot); } catch (Throwable t) {
+                        if (!gMirrorFailedLogged) { gMirrorFailedLogged = true; System.out.println("SystemServerProbe: Mirror PC compose FAIL " + t); t.printStackTrace(System.out); System.out.flush(); }
+                    }
+                    synchronized (gMirrorPcLock) {
+                        slot.wins.clear();
+                        slot.state = 0;
+                    }
+                }
             }
-            gMirrorBitmap.getPixels(gMirrorPixels, 0, MIRROR_W, 0, 0, MIRROR_W, MIRROR_H);
-            long latencyMs = (System.nanoTime() - gMirrorPcStartNs) / 1000000L;
-            mirrorWriteCurrentFrame(-1, drawn, "pc=" + gMirrorPcOk + "/" + gMirrorPcTotal + " latencyMs=" + latencyMs, t0);
-        } catch (Throwable t) {
-            if (!gMirrorFailedLogged) { gMirrorFailedLogged = true; System.out.println("SystemServerProbe: Mirror PC compose FAIL " + t); t.printStackTrace(System.out); System.out.flush(); }
+        }, "MirrorPcCompose");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static void mirrorBlendLayer(android.graphics.Bitmap bmp, int w, int h, int left, int top) {
+        int n = w * h;
+        if (gMirrorLayerPixels == null || gMirrorLayerPixels.length < n) gMirrorLayerPixels = new int[n];
+        if (gMirrorLayerDirect == null || gMirrorLayerDirect.capacity() < n * 4) {
+            gMirrorLayerDirect = java.nio.ByteBuffer.allocateDirect(n * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            gMirrorLayerDirectInt = gMirrorLayerDirect.asIntBuffer();
+        }
+        gMirrorLayerDirect.clear();
+        bmp.copyPixelsToBuffer(gMirrorLayerDirect);
+        gMirrorLayerDirectInt.position(0);
+        gMirrorLayerDirectInt.get(gMirrorLayerPixels, 0, n);
+        for (int row = 0; row < h; row++) {
+            int dy = top + row;
+            if (dy < 0 || dy >= MIRROR_H) continue;
+            int sx = Math.max(0, -left);
+            int ex = Math.min(w, MIRROR_W - left);
+            int srow = row * w;
+            int drow = dy * MIRROR_W + left;
+            for (int sx1 = sx; sx1 < ex; sx1++) {
+                int sp = gMirrorLayerPixels[srow + sx1];
+                int sa = sp >>> 24;
+                if (sa == 0) continue;
+                int di = drow + sx1;
+                if (sa == 255) { gMirrorPixels[di] = sp; continue; }
+                int dp = gMirrorPixels[di];
+                int da = dp >>> 24;
+                if (da == 0) { gMirrorPixels[di] = sp; continue; }
+                int outA = sa + da * (255 - sa) / 255;
+                int wS = sa * 255;
+                int wD = da * (255 - sa);
+                int den = outA * 255;
+                int outR = (((sp >> 16) & 255) * wS + ((dp >> 16) & 255) * wD) / den;
+                int outG = (((sp >> 8) & 255) * wS + ((dp >> 8) & 255) * wD) / den;
+                int outB = ((sp & 255) * wS + (dp & 255) * wD) / den;
+                gMirrorPixels[di] = (outA << 24) | (outR << 16) | (outG << 8) | outB;
+            }
         }
     }
 
-    static void mirrorPcTick() {
-        if (!initMirrorBuffer()) return;
-        long now = System.nanoTime();
-        if (gMirrorPcInFlight && now - gMirrorPcStartNs < 1500000000L) return;
-        if (!gMirrorDirty && now - gMirrorLastCaptureNs < 1000000000L) return;
-        gMirrorDirty = false;
-        gMirrorLastCaptureNs = now;
-        if (gMirrorPcInFlight) {
-            System.out.println("SystemServerProbe: Mirror PC timeout pending=" + gMirrorPcPending + " total=" + gMirrorPcTotal);
-            gMirrorPcInFlight = false;
-        }
-        long t0 = System.nanoTime();
+    static void mirrorPcCompose(MirrorPcSlot slot) {
         if (gMirrorBitmap == null) {
             gMirrorBitmap = android.graphics.Bitmap.createBitmap(MIRROR_W, MIRROR_H, android.graphics.Bitmap.Config.ARGB_8888);
             gMirrorCanvas = new android.graphics.Canvas(gMirrorBitmap);
             gMirrorPixels = new int[MIRROR_W * MIRROR_H];
+            gMirrorPrevPixels = new int[MIRROR_W * MIRROR_H];
+            gMirrorComposePaint = new android.graphics.Paint();
+            gMirrorPixelsDirect = java.nio.ByteBuffer.allocateDirect(MIRROR_W * MIRROR_H * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            gMirrorPixelsDirectInt = gMirrorPixelsDirect.asIntBuffer();
+            gMirrorTileWriter = gMirrorBuf.duplicate();
+            gMirrorTileWriter.order(java.nio.ByteOrder.LITTLE_ENDIAN);
         }
+        long t0 = System.nanoTime();
+        int drawn = 0;
+        int baseIdx = -1;
+        for (int wi = 0; wi < slot.wins.size(); wi++) {
+            MirrorPcWindow win = slot.wins.get(wi);
+            if (win.ok && win.bmp != null && win.left == 0 && win.top == 0 && win.w == MIRROR_W && win.h == MIRROR_H) baseIdx = wi;
+        }
+        boolean desktopMode = baseIdx < 0;
+        if (baseIdx >= 0) {
+            MirrorPcWindow base = slot.wins.get(baseIdx);
+            gMirrorPixelsDirect.clear();
+            base.bmp.copyPixelsToBuffer(gMirrorPixelsDirect);
+            gMirrorPixelsDirectInt.position(0);
+            gMirrorPixelsDirectInt.get(gMirrorPixels, 0, MIRROR_W * MIRROR_H);
+            drawn++;
+            for (int wi = baseIdx + 1; wi < slot.wins.size(); wi++) {
+                MirrorPcWindow win = slot.wins.get(wi);
+                if (!win.ok || win.bmp == null) continue;
+                mirrorBlendLayer(win.bmp, win.w, win.h, win.left, win.top);
+                drawn++;
+            }
+        } else {
+            java.util.Arrays.fill(gMirrorPixels, 0);
+            for (MirrorPcWindow win : slot.wins) {
+                if (!win.ok || win.bmp == null) continue;
+                mirrorBlendLayer(win.bmp, win.w, win.h, win.left, win.top);
+                drawn++;
+            }
+        }
+        long t1 = System.nanoTime();
+        boolean modeChanged = !gMirrorLastDesktopModeValid || desktopMode != gMirrorLastDesktopMode;
+        gMirrorLastDesktopMode = desktopMode;
+        gMirrorLastDesktopModeValid = true;
+        gMirrorBuf.putInt(MIRROR_DESKTOP_OFF, desktopMode ? 1 : 0);
+        long tileMask = (modeChanged || !gMirrorPrevValid) ? MIRROR_ALL_TILES_MASK : slot.dirtyTileMask;
+        int changedTiles = 0;
+        for (int tile = 0; tile < MIRROR_TILE_COUNT; tile++) {
+            if ((tileMask & (1L << tile)) == 0) continue;
+            int y = tile * MIRROR_TILE_H;
+            int rows = Math.min(MIRROR_TILE_H, MIRROR_H - y);
+            int start = y * MIRROR_W;
+            int end = start + rows * MIRROR_W;
+            boolean changed = !gMirrorPrevValid;
+            if (!changed) {
+                for (int pi = start; pi < end; pi++) {
+                    if (gMirrorPixels[pi] != gMirrorPrevPixels[pi]) { changed = true; break; }
+                }
+            }
+            if (!changed) continue;
+            changedTiles++;
+            int seqOff = MIRROR_TILESEQ_OFF + tile * 4;
+            int seq = gMirrorBuf.getInt(seqOff);
+            gMirrorBuf.putInt(seqOff, seq + 1);
+            gMirrorTileWriter.position(MIRROR_TILEDATA_OFF + tile * MIRROR_STRIDE);
+            gMirrorTileWriter.asIntBuffer().put(gMirrorPixels, start, rows * MIRROR_W);
+            gMirrorBuf.putInt(seqOff, seq + 2);
+            System.arraycopy(gMirrorPixels, start, gMirrorPrevPixels, start, rows * MIRROR_W);
+        }
+        gMirrorPrevValid = true;
+        gMirrorFrameSeq++;
+        gMirrorBuf.putInt(MIRROR_TILECOUNT_OFF, MIRROR_TILE_COUNT);
+        gMirrorBuf.putInt(MIRROR_W_OFF, MIRROR_W);
+        gMirrorBuf.putInt(MIRROR_H_OFF, MIRROR_H);
+        gMirrorBuf.putInt(MIRROR_TILEH_OFF, MIRROR_TILE_H);
+        gMirrorBuf.putInt(MIRROR_FRAMESEQ_OFF, gMirrorFrameSeq);
+        gMirrorBuf.putLong(MIRROR_TIMESTAMP_OFF, System.currentTimeMillis());
+        long t2 = System.nanoTime();
+        gMirrorFrames++;
+        gMirrorTotalRenderNs += (t1 - t0);
+        gMirrorTotalWriteNs += (t2 - t1);
+        if (gMirrorLogWindowStartNs == 0) gMirrorLogWindowStartNs = t2;
+        gMirrorLogWindowFrames++;
+        gMirrorLogLatencySumMs += Math.max(0L, (slot.doneNs - slot.startNs) / 1000000L);
+        if (t2 - gMirrorLastLogNs >= 3000000000L) {
+            long elapsedNs = Math.max(1L, t2 - gMirrorLogWindowStartNs);
+            double fps = gMirrorLogWindowFrames * 1000000000.0 / elapsedNs;
+            double latMs = gMirrorLogLatencySumMs / (double) Math.max(1L, gMirrorLogWindowFrames);
+            System.out.println("SystemServerProbe: Mirror frame=" + gMirrorFrameSeq + " frames=" + gMirrorFrames
+                + " fps=" + String.format(java.util.Locale.US, "%.1f", fps)
+                + " slots=" + MIRROR_PC_SLOT_COUNT + " pc=" + slot.ok + "/" + slot.total
+                + " desk=" + (desktopMode ? 1 : 0)
+                + " winSig=" + gMirrorPcWindowSig
+                + " tiles=" + changedTiles + "/" + MIRROR_TILE_COUNT
+                + " renderMs=" + String.format(java.util.Locale.US, "%.1f", (t1 - t0) / 1e6)
+                + " writeMs=" + String.format(java.util.Locale.US, "%.1f", (t2 - t1) / 1e6)
+                + " avgRenderMs=" + String.format(java.util.Locale.US, "%.1f", gMirrorTotalRenderNs / (double) Math.max(1, gMirrorFrames) / 1e6)
+                + " avgWriteMs=" + String.format(java.util.Locale.US, "%.1f", gMirrorTotalWriteNs / (double) Math.max(1, gMirrorFrames) / 1e6)
+                + " avgLatencyMs=" + String.format(java.util.Locale.US, "%.1f", latMs));
+            System.out.flush();
+            gMirrorLastLogNs = t2;
+            gMirrorLogWindowStartNs = t2;
+            gMirrorLogWindowFrames = 0;
+            gMirrorLogLatencySumMs = 0;
+        }
+    }
+
+    static void mirrorPcWindowDone(MirrorPcSlot slot, long gen, MirrorPcWindow win, boolean success) {
+        synchronized (gMirrorPcLock) {
+            if (slot.gen != gen || slot.state != 1) return;
+            if (success) { win.ok = true; slot.ok++; }
+            slot.pending--;
+            if (slot.pending <= 0) {
+                slot.doneNs = System.nanoTime();
+                if (slot.configGen == gMirrorPcConfigGen) {
+                    slot.state = 2;
+                    gMirrorPcReadyQueue.add(slot);
+                    gMirrorPcLock.notifyAll();
+                } else {
+                    slot.wins.clear();
+                    slot.state = 0;
+                }
+            }
+        }
+    }
+
+    static android.graphics.Bitmap mirrorPcSlotBitmap(MirrorPcSlot slot, MirrorPcWindow win) {
+        String key = win.title + "|" + win.w + "x" + win.h;
+        android.graphics.Bitmap bmp = slot.bmps.get(key);
+        if (bmp == null || bmp.isRecycled() || bmp.getWidth() != win.w || bmp.getHeight() != win.h) {
+            bmp = android.graphics.Bitmap.createBitmap(win.w, win.h, android.graphics.Bitmap.Config.ARGB_8888);
+            slot.bmps.put(key, bmp);
+        }
+        return bmp;
+    }
+
+    static void mirrorPcTick() {
+        if (!initMirrorBuffer()) return;
+        mirrorPcStartWorker();
+        long now = System.nanoTime();
+        if (gMirrorBenchFile == null) {
+            String data = System.getenv("ANDROID_DATA");
+            if (data == null || data.isEmpty()) data = "/data/user/0/dev.silver.shell/files";
+            gMirrorBenchFile = new java.io.File(data, "root/sfs/mirror-bench");
+        }
+        if (now - gMirrorBenchCheckNs >= 250000000L) {
+            gMirrorBenchCheckNs = now;
+            boolean active = gMirrorBenchFile.exists();
+            if (active != gMirrorBenchActive) {
+                gMirrorBenchActive = active;
+                System.out.println("SystemServerProbe: Mirror bench " + (active ? "ON" : "OFF"));
+                System.out.flush();
+            }
+        }
+        if (gMirrorBenchActive) {
+            if (gMirrorBenchView != null) gMirrorBenchView.invalidate();
+            gMirrorDirty = true;
+        }
+        boolean needCapture = gMirrorDirty || now - gMirrorLastCaptureNs >= 500000000L;
+        MirrorPcSlot free = null;
+        for (int si = 0; si < MIRROR_PC_SLOT_COUNT; si++) {
+            if (gMirrorPcSlots[si] == null) {
+                MirrorPcSlot ns = new MirrorPcSlot();
+                ns.id = si;
+                gMirrorPcSlots[si] = ns;
+            }
+            if (gMirrorPcSlots[si].state == 0) { free = gMirrorPcSlots[si]; break; }
+        }
+        if (!needCapture || free == null) return;
+        gMirrorDirty = false;
+        gMirrorLastCaptureNs = now;
         try {
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
             java.lang.reflect.Field sf = wmg.getDeclaredField("sDefaultWindowManager");
@@ -1056,6 +1329,7 @@ public class SystemServerProbe {
             java.util.List views = inst == null ? null : (java.util.List) vf.get(inst);
             java.util.List roots = inst == null ? null : (java.util.List) rf.get(inst);
             java.util.List<MirrorPcWindow> wins = new java.util.ArrayList<>();
+            StringBuilder sig = new StringBuilder();
             if (views != null) {
                 for (int i = 0; i < views.size(); i++) {
                     String title = "";
@@ -1077,6 +1351,7 @@ public class SystemServerProbe {
                     if (surface == null || !surface.isValid()) continue;
                     MirrorPcWindow win = new MirrorPcWindow();
                     win.title = title; win.view = v; win.surface = surface; win.w = w; win.h = h;
+                    if (title.equals("StatusBar")) gMirrorBenchView = v;
                     if (title.contains("ScreenDecorOverlayBottom")) win.top = MIRROR_H - h;
                     else win.top = 0;
                     win.left = 0;
@@ -1084,44 +1359,92 @@ public class SystemServerProbe {
                 }
             }
             wins.sort((a, b) -> Integer.compare(mirrorZ(a.title), mirrorZ(b.title)));
-            if (wins.isEmpty()) {
-                gMirrorCanvas.drawColor(android.graphics.Color.BLACK);
-                gMirrorBitmap.getPixels(gMirrorPixels, 0, MIRROR_W, 0, 0, MIRROR_W, MIRROR_H);
-                mirrorWriteCurrentFrame(0, 0, "pc=0/0", t0);
-                return;
+            for (MirrorPcWindow win : wins) {
+                mirrorPcSlotBitmap(free, win);
+                mirrorEnsureDrawListener(win.title, win.view);
+                sig.append(win.title).append(':').append(win.w).append('x').append(win.h).append(',');
+            }
+            String newSig = sig.toString();
+            boolean configChanged = false;
+            if (!newSig.equals(gMirrorPcWindowSig)) {
+                if (gMirrorPcWindowSig.length() > 0) {
+                    System.out.println("SystemServerProbe: Mirror PC windows changed [" + gMirrorPcWindowSig + "] -> [" + newSig + "]");
+                    System.out.flush();
+                }
+                gMirrorPcWindowSig = newSig;
+                configChanged = true;
+                gMirrorPcConfigGen++;
+            }
+            long dirtyMask = 0L;
+            boolean staleRefresh = now - gMirrorLastCaptureNs >= 480000000L;
+            boolean allDirty = configChanged || staleRefresh;
+            synchronized (gMirrorDrawLock) {
+                for (MirrorPcWindow win : wins) {
+                    Integer curObj = gMirrorTitleDrawGen.get(win.title);
+                    int cur = curObj == null ? 0 : curObj;
+                    Integer lastObj = gMirrorLastCapturedDrawGen.get(win.title);
+                    int last = lastObj == null ? -1 : lastObj;
+                    win.dirty = cur != last;
+                    gMirrorLastCapturedDrawGen.put(win.title, cur);
+                }
             }
             for (MirrorPcWindow win : wins) {
-                if (win.bmp == null || win.bmp.getWidth() != win.w || win.bmp.getHeight() != win.h) {
-                    win.bmp = android.graphics.Bitmap.createBitmap(win.w, win.h, android.graphics.Bitmap.Config.ARGB_8888);
-                }
-                win.ok = false;
+                if (!allDirty && !win.dirty) continue;
+                int y0 = Math.max(0, win.top);
+                int y1 = Math.min(MIRROR_H, win.top + win.h);
+                if (y1 <= y0) continue;
+                int t0 = y0 / MIRROR_TILE_H;
+                int t1 = Math.min(MIRROR_TILE_COUNT - 1, (y1 - 1) / MIRROR_TILE_H);
+                for (int ti = t0; ti <= t1; ti++) dirtyMask |= (1L << ti);
             }
-            gMirrorPcWindows = wins;
-            gMirrorPcTotal = wins.size();
-            gMirrorPcOk = 0;
-            gMirrorPcPending = wins.size();
-            final long gen = ++gMirrorPcGen;
-            gMirrorPcStartNs = System.nanoTime();
-            gMirrorPcInFlight = true;
+            free.dirtyTileMask = dirtyMask;
+            if (wins.isEmpty()) {
+                // No visible windows: compose a black frame directly into the freed slot.
+                free.wins.clear();
+                free.gen = ++gMirrorPcGenNext;
+                free.configGen = gMirrorPcConfigGen;
+                free.startNs = now;
+                free.doneNs = now;
+                free.pending = 0; free.ok = 0; free.total = 0;
+                synchronized (gMirrorPcLock) {
+                    free.state = 2;
+                    gMirrorPcReadyQueue.add(free);
+                    gMirrorPcLock.notifyAll();
+                }
+                return;
+            }
+            free.gen = ++gMirrorPcGenNext;
+            free.configGen = gMirrorPcConfigGen;
+            free.startNs = System.nanoTime();
+            free.doneNs = 0;
+            free.ok = 0;
+            free.total = wins.size();
+            free.wins = wins;
+            free.pending = wins.size();
+            free.state = 1;
+            final long gen = free.gen;
+            final MirrorPcSlot slot = free;
             final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
             for (final MirrorPcWindow win : wins) {
+                win.ok = false;
+                win.bmp = mirrorPcSlotBitmap(slot, win);
                 try {
                     android.view.PixelCopy.request(win.surface, win.bmp, new android.view.PixelCopy.OnPixelCopyFinishedListener() {
                         @Override public void onPixelCopyFinished(int resultCode) {
-                            if (gen != gMirrorPcGen) return;
-                            if (resultCode == android.view.PixelCopy.SUCCESS) { win.ok = true; gMirrorPcOk++; }
-                            gMirrorPcPending--;
-                            if (gMirrorPcPending <= 0) mirrorPcComplete(gen);
+                            mirrorPcWindowDone(slot, gen, win, resultCode == android.view.PixelCopy.SUCCESS);
                         }
                     }, main);
                 } catch (Throwable pt) {
-                    System.out.println("SystemServerProbe: Mirror PC request FAIL title=" + win.title + " :: " + pt);
-                    gMirrorPcPending--;
-                    if (gMirrorPcPending <= 0) mirrorPcComplete(gen);
+                    if (!gMirrorDrawFailLogged.containsKey("pixelcopy:" + win.title)) {
+                        gMirrorDrawFailLogged.put("pixelcopy:" + win.title, true);
+                        System.out.println("SystemServerProbe: Mirror PC request FAIL title=" + win.title + " :: " + pt);
+                    }
+                    mirrorPcWindowDone(slot, gen, win, false);
                 }
             }
         } catch (Throwable t) {
-            gMirrorPcInFlight = false;
+            free.state = 0;
+            free.wins.clear();
             if (!gMirrorFailedLogged) { gMirrorFailedLogged = true; System.out.println("SystemServerProbe: Mirror PC tick FAIL " + t); t.printStackTrace(System.out); System.out.flush(); }
         }
     }
@@ -1395,23 +1718,54 @@ public class SystemServerProbe {
         } catch (Throwable t) { System.out.println("SystemServerProbe: DirectExpand FAIL " + t); t.printStackTrace(System.out); }
         System.out.flush();
     }
-    static void prepareShadeForSwipe() {
+    static boolean isShadeExpanded() {
         try {
-            android.view.View root = findRootViewByTitle("NotificationShade");
-            System.out.println("SystemServerProbe: ShadeSwipe root=" + root);
-            if (root == null) return;
-            android.view.View panel = mirrorFindClass(root, "com.android.systemui.shade.NotificationPanelView", 0);
-            root.setVisibility(android.view.View.VISIBLE);
-            root.setAlpha(1f);
-            if (panel != null) { panel.setVisibility(android.view.View.VISIBLE); panel.setAlpha(1f); }
-            root.requestLayout(); root.invalidate();
-            System.out.println("SystemServerProbe: ShadeSwipe prepared rootVis=" + root.getVisibility() + " panelVis=" + (panel == null ? null : panel.getVisibility()));
-            final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("before-expand"); logShadeMethodProbe(); tryExpandShadeMain(); } }, 700L);
-            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("after-cmd-expand"); tryDirectExpandMain(); } }, 1400L);
-            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("after-direct-expand"); } }, 2200L);
-            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("settled"); } }, 3200L);
-        } catch (Throwable t) { System.out.println("SystemServerProbe: ShadeSwipe FAIL " + t); t.printStackTrace(System.out); }
+            Object panel = getShadePanel();
+            if (panel != null) {
+                try {
+                    Object v = panel.getClass().getMethod("getExpandedFraction").invoke(panel);
+                    if (v instanceof Float) return ((Float) v) > 0.5f;
+                } catch (Throwable ig) {}
+            }
+            if (gShadeController != null) {
+                Object v = shadeFindField(gShadeController, "mExpandedVisible");
+                if (v instanceof Boolean) return (Boolean) v;
+            }
+        } catch (Throwable t) { }
+        return false;
+    }
+    static void tryDirectCollapseMain() {
+        try {
+            if (gShadeController == null) return;
+            String[] names = new String[]{"animateCollapseShade", "animateCollapsePanels", "animateCollapseQs", "collapseShade"};
+            for (String name : names) {
+                for (java.lang.reflect.Method m : gShadeController.getClass().getMethods()) {
+                    if (!m.getName().equals(name)) continue;
+                    try {
+                        m.setAccessible(true);
+                        Object[] args = new Object[m.getParameterCount()];
+                        Class<?>[] pt = m.getParameterTypes();
+                        for (int i = 0; i < args.length; i++) {
+                            if (pt[i] == int.class) args[i] = 0;
+                            else if (pt[i] == float.class) args[i] = 0f;
+                            else if (pt[i] == boolean.class) args[i] = false;
+                            else args[i] = null;
+                        }
+                        Object r = m.invoke(gShadeController, args);
+                        System.out.println("SystemServerProbe: DirectCollapse " + name + "/" + args.length + " -> " + r);
+                        System.out.flush();
+                        return;
+                    } catch (Throwable t) {
+                        System.out.println("SystemServerProbe: DirectCollapse " + name + " ERR " + t);
+                    }
+                }
+            }
+            System.out.println("SystemServerProbe: DirectCollapse no method found");
+            System.out.flush();
+        } catch (Throwable t) { System.out.println("SystemServerProbe: DirectCollapse FAIL " + t); }
+    }
+    static void prepareShadeForSwipe() {
+        System.out.println("SystemServerProbe: desktop-first boot: shade left collapsed (swipe down to open)");
         System.out.flush();
     }
     static int mirrorForceVisible(android.view.View v, int depth) {
@@ -1484,11 +1838,7 @@ public class SystemServerProbe {
                 android.view.View v = (android.view.View) views.get(i);
                 System.out.println("SystemServerProbe: ForceShade [" + i + "] " + title + " vis=" + v.getVisibility() + " a=" + v.getAlpha());
                 try {
-                    android.view.ViewTreeObserver.OnDrawListener dl = new android.view.ViewTreeObserver.OnDrawListener() {
-                        @Override public void onDraw() { gMirrorDirty = true; }
-                    };
-                    v.getViewTreeObserver().addOnDrawListener(dl);
-                    gMirrorOnDrawListeners.add(dl);
+                    mirrorEnsureDrawListener(title, v);
                 } catch (Throwable ig) {}
                 if (title.contains("StatusBar")) {
                     android.view.View psb = mirrorFindClass(v, "com.android.systemui.statusbar.phone.PhoneStatusBarView", 0);
@@ -1664,6 +2014,8 @@ public class SystemServerProbe {
                         gInputTarget = chooseHostInputTarget(x, y);
                         gInputDownTime = now;
                         gInputLastX = x; gInputLastY = y;
+                        gInputDownX = x; gInputDownY = y;
+                        gInputDownShadeExpanded = isShadeExpanded();
                         if (gInputTarget != null) {
                             android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0);
                             ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
@@ -1684,6 +2036,21 @@ public class SystemServerProbe {
                         ev.recycle();
                         System.out.println("SystemServerProbe: HostInput UP x=" + gInputLastX + " y=" + gInputLastY + " target=" + gInputTarget.getClass().getSimpleName());
                         gInputTarget = null;
+                        final int gdx = gInputLastX - gInputDownX;
+                        final int gdy = gInputLastY - gInputDownY;
+                        if (!gInputDownShadeExpanded) {
+                            boolean swipeOpen = gdy > 100;
+                            boolean tapStatusBar = Math.abs(gdy) < 60 && gInputDownY < 84;
+                            if (swipeOpen || tapStatusBar) {
+                                final android.os.Handler mh = new android.os.Handler(android.os.Looper.getMainLooper());
+                                mh.postDelayed(new Runnable() { @Override public void run() { tryDirectExpandMain(); } }, 90L);
+                                System.out.println("SystemServerProbe: Gesture open-shade dy=" + gdy + " tapSB=" + tapStatusBar);
+                            }
+                        } else if (gdy < -100) {
+                            final android.os.Handler mh = new android.os.Handler(android.os.Looper.getMainLooper());
+                            mh.postDelayed(new Runnable() { @Override public void run() { tryDirectCollapseMain(); } }, 90L);
+                            System.out.println("SystemServerProbe: Gesture close-shade dy=" + gdy);
+                        }
                     }
                     gInputLastType = type;
                 } catch (Throwable t) {
