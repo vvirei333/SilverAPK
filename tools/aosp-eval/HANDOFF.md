@@ -74,3 +74,38 @@ adb -s 2c0f09d9 shell 'settings put global settings_enable_monitor_phantom_procs
 - Check probe alive: `adb shell "ps -A -o PID,PPID,RSS,NAME | grep -E 'app_process|silver'"`.
 - Host `host-surface.txt` perf `0.0fps` when guest idle is expected; during swipes should be 30–53.
 - Thermal: `adb shell 'dumpsys battery | grep temperature'` (tenths °C); last ~37–39 °C.
+
+
+## 2026-12-18 19:05 update: build60 — main-thread KeyCharacterMap crash / virtual keyboard
+- Build59 verified: Calculator launches and receives touches (display changed to 255,557); Settings launched too (`com.android.settings/.Settings` alias -> `com.android.settings.homepage.SettingsHomepageActivity`, `GuestLaunch SUCCESS pkg=com.android.settings`). PiP live preview + tap-to-fullscreen works. Probe survived >132 s (Watchdog allowRestart=false).
+- New crash when user opened Messaging at 18:52:28: `SystemServer.main FAIL android.view.KeyCharacterMap$UnavailableException: Could not load key character map for device -1` from `AppCompatDelegateImpl.preparePanel` -> `doInvalidatePanelMenu` posted Runnable on main looper. Because the exception propagates out of `Looper.loop`/`SystemServer.run`, the probe main thread exits and process exits rc=0; NativeRuntime auto-restarts it -> ~2 min reloader screen, user sees "app killed / hang". Same root cause as earlier android.display death (`KeyCharacterMap.load(-1)`).
+- Root cause: `KeyCharacterMap.load(-1)` asks `InputManagerGlobal.getInputDevice(-1)`; probe's `InputManagerGlobal.mInputDevices` SparseArray has no key -1 (probe InputManagerService has no virtual keyboard device), so it throws.
+- Build60 fix (compiled, 197184 bytes, APK built OK, NOT YET DEVICE-VERIFIED because battery hit 45.7 °C > 45 °C guard and app was force-stopped to cool):
+  - Save host ServiceManager into `gHostServiceManager` in `patchServiceManager`.
+  - `installVirtualKeyboardFix()` in SystemServerProbe: gets probe `InputManagerGlobal.getInstance()`, ensures `mInputDevices` populated, fetches host `"input"` IInputManager via saved host ServiceManager, tries host `getInputDevice(-1)` then host `getInputDeviceIds()` first device; fallback any probe InputDevice; puts that InputDevice into probe `InputManagerGlobal.mInputDevices` at key -1; tests `KeyCharacterMap.load(-1)`; logs `virtual keyboard fix installed src=... devName=... keyboardType=...`; if device list resets, re-adds on next check. Called at start of `startLauncherInProcess()` and every 10 s in `keepGuestAwake()`; keepalive first delay changed 1000ms -> 100ms.
+  - If host `getInputDevice(-1)` returns null, host first id device used; KCM parcel creates valid native pointer in probe process. If that test FAILS, inspector logs reason; then alternative is to call probe `InputManagerGlobal.createVirtualKeyboard` or register a real virtual keyboard via InputManagerService, or fallback custom InputDevice+KeyCharacterMap(0) if getKeyboardType not called.
+- Messaging secondary issue: `GuestLaunch Application.onCreate FAIL java.lang.IllegalArgumentException: uid 1000 cannot schedule job in com.android.messaging` (JobScheduler uid/package check), AsyncTask #1/#2 RuntimeException, onResume InvocationTargetException; Activity still created. May need to skip/replace Application or grant job scheduling for guest apps after KCM fixed; verify Messaging/other AppCompat apps no longer crash main.
+- Next steps:
+  1. Wait for battery < ~42 °C before launching build60.
+  2. Install build60, launch, wait ready (~60–75 s), verify log line `virtual keyboard fix installed ...` and `KeyCharacterMap.load(-1)` works. Test opening Messaging (and another AppCompat app) — probe must not exit rc=0. Check `adb logcat -d | grep KeyCharacterMap` not from host fatal.
+  3. Test FULL off -> PiP live preview -> tap PiP expands fullscreen again (already worked build58/59).
+  4. Consider making main-thread uncaught exceptions non-fatal in general (e.g. wrapper/looper protection or catching), but KCM fix should remove common crash.
+  5. Commit/push build60 intended files after verification; keep HANDOFF/PROGRESS in sync to repo `tools/aosp-eval/`.
+- Thermal incident: 19:07 MSK battery reached 45.7 °C; force-stopped `dev.silver.shell` (probe) to cool. Do not run synthetic taps/swipes; let device cool first.
+
+
+## 2026-12-18 19:22 final status (user paused for rest)
+- Committed/pushed WIP at f2fa46b (build59). Builds 60-65 changes are committed in the next commit (build65 source+dex; APK built but NOT installed).
+- Installed on device at pause: build64 (19:20:21). Probe session `silver-20261218-192022.log`; guest-ready 19:21:24.
+- Verified after f2fa46b:
+  - build60 virtual keyboard fix works: `virtual keyboard fix installed src=host(-1) devName=Virtual devId=-1 kcm=KeyCharacterMap keyboardType=4` before guest-ready.
+  - build61 main-looper resume: new logic in SystemServerProbe main catch; if main-thread uncaught exception occurs, logs `resuming main looper to keep guest OS alive` and continues `Looper.loop()`; probe stays alive instead of rc=0 exit. (Not yet observed in log because build62/64 didn't hit a main-thread crash during tests, but code built.)
+  - build62 LauncherState classloader fix + provider callingPackage `android`; Contacts tap no longer blocks/freezes; provider fake in build63/64 returns empty MatrixCursor + Bundle; no Timeout waiting for provider logs after fix.
+  - build64 fake Settings provider (`call` + `query` defaults incl. device_provisioned=1) STILL showed blank white Settings screen at 19:21:40 screenshot. Need debug: likely fake `call` parsing wrong (IContentProvider.call args: AttributionSource, String callingPackage, String method, String argKey, Bundle extras; our parser expects String#1=method, String#2=key after first String authority — verify actual method strings GET_global etc), or SettingsHomepageActivity finished due to some other check (adb logcat tag SettingsHomepageActivity may show "Device is not provisioned, exiting Settings" or fragments failed). Also fake holder may fail in ActivityThread.installProvider (see UserInfoController stack at 19:18:22: installProvider line 9064 threw, AsyncTask #1). Add logging to fake provider call/query + `installProvider` exception cause.
+  - build65 built but not installed: HostSurfaceView `refreshMirrorFrame` uses `tileBmp.copyPixelsFromBuffer(tb)` directly (no Kotlin per-pixel R/B swap/setPixels); probe MIRROR_PC_SLOT_COUNT=4, mirror poll 4ms, staleRefresh fix. Next: install build65, check colors and fps during screen swipes / in-app animations. If colors inverted, check copyPixelsFromBuffer byte order vs copyPixelsToBuffer (should match RGBA bytes exactly).
+- User feedback at pause: "все ладно на отдых" — stop workloads/rest. Battery was ~45°C earlier; user said ignore temperatures for now.
+- Next AI steps:
+  1. Install build65, verify mirror colors and fps logs (probe Mirror frame fps should rise; host perf overlay during continuous animation should approach 50-60).
+  2. Fix Settings blank: inspect fake Settings call/query; ensure `device_provisioned=1`; perhaps use LayerType/real fragments; test Settings and Contacts screenshots.
+  3. Add Toast/host message when launchGuestActivity fails (Phone/Browser/Play Store).
+  4. Commit/push remaining changes; update HANDOFF/PROGRESS.

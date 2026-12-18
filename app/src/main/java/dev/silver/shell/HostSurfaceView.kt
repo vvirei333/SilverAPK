@@ -687,34 +687,25 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             val y = i * tileH
             val rows = minOf(tileH, h - y)
             if (rows <= 0) continue
-            val need = w * rows
-            if (mirrorPixels.size < need) {
-                val grown = IntArray(need)
-                mirrorPixels.copyInto(grown)
-                mirrorPixels = grown
-            }
-            val tb = buf.duplicate()
-            tb.order(ByteOrder.LITTLE_ENDIAN)
-            tb.position(MIRROR_TILEDATA_OFF + i * stride)
-            tb.asIntBuffer().get(mirrorPixels, 0, need)
-            // Probe composes from Bitmap.copyPixelsToBuffer() raw RGBA bytes read as
-            // little-endian ints (ABGR). Bitmap.setPixels() below expects ARGB ints,
-            // so swap R and B for the changed tile.
-            for (pi in 0 until need) {
-                val v = mirrorPixels[pi]
-                mirrorPixels[pi] = (v and -16777216) or
-                    ((v and 0xFF) shl 16) or
-                    (v and 0xFF00) or
-                    ((v ushr 16) and 0xFF)
-            }
-            val s2 = buf.getInt(seqOff)
-            if (s1 != s2 || (s2 and 1) != 0) continue
             var tileBmp = mirrorTileBitmaps[i]
             if (tileBmp == null || tileBmp.width != w || tileBmp.height != rows) {
                 tileBmp = Bitmap.createBitmap(w, rows, Bitmap.Config.ARGB_8888)
                 mirrorTileBitmaps[i] = tileBmp
             }
-            tileBmp.setPixels(mirrorPixels, 0, w, 0, 0, w, rows)
+            // Probe writes the raw RGBA_8888 bytes produced by Bitmap.copyPixelsToBuffer,
+            // so copy them straight into the tile bitmap (no per-pixel Kotlin R/B swap).
+            val tb = buf.duplicate()
+            tb.order(ByteOrder.LITTLE_ENDIAN)
+            val start = MIRROR_TILEDATA_OFF + i * stride
+            tb.position(start)
+            tb.limit(start + w * rows * 4)
+            try {
+                tileBmp.copyPixelsFromBuffer(tb)
+            } catch (_: Throwable) {
+                continue
+            }
+            val s2 = buf.getInt(seqOff)
+            if (s1 != s2 || (s2 and 1) != 0) continue
             mirrorTileSeq[i] = s2
             changed = true
         }

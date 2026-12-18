@@ -1175,10 +1175,233 @@ public class SystemServerProbe {
         try { if (gLauncherActivity != null) launcherGoTo("NORMAL", false); } catch (Throwable ig) {}
         System.out.flush();
     }
+    static Object gHostServiceManager;
+    static volatile boolean gVirtualKeyboardFixed = false;
+    static volatile boolean gVirtualKeyboardFixLogged = false;
+    static void installVirtualKeyboardFix() {
+        try {
+            Class<?> imgCls = Class.forName("android.hardware.input.InputManagerGlobal");
+            Object img = imgCls.getMethod("getInstance").invoke(null);
+            if (img == null) return;
+            try { imgCls.getMethod("getInputDevice", int.class).invoke(img, Integer.valueOf(-1)); } catch (Throwable ig) {}
+            Object devicesObj = getFieldRecursive(img, "mInputDevices");
+            if (!(devicesObj instanceof android.util.SparseArray)) {
+                if (!gVirtualKeyboardFixLogged) { gVirtualKeyboardFixLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix: no mInputDevices yet"); }
+                return;
+            }
+            android.util.SparseArray sa = (android.util.SparseArray) devicesObj;
+            if (sa.indexOfKey(-1) >= 0 && sa.get(-1) != null) {
+                try {
+                    Object k0 = Class.forName("android.view.KeyCharacterMap").getMethod("load", int.class).invoke(null, Integer.valueOf(-1));
+                    if (k0 != null) { gVirtualKeyboardFixed = true; return; }
+                } catch (Throwable ig0) {}
+            }
+            android.view.InputDevice src = null;
+            String srcDesc = "";
+            if (gHostServiceManager != null) {
+                try {
+                    java.lang.reflect.Method hsmGet = gHostServiceManager.getClass().getMethod("getService", String.class);
+                    hsmGet.setAccessible(true);
+                    Object hostInputBinder = hsmGet.invoke(gHostServiceManager, "input");
+                    if (hostInputBinder instanceof IBinder) {
+                        Class<?> imStub = Class.forName("android.hardware.input.IInputManager$Stub");
+                        Object hostIm = imStub.getMethod("asInterface", IBinder.class).invoke(null, hostInputBinder);
+                        Object dev = null;
+                        try { dev = hostIm.getClass().getMethod("getInputDevice", int.class).invoke(hostIm, Integer.valueOf(-1)); } catch (Throwable ig) {}
+                        if (dev instanceof android.view.InputDevice) { src = (android.view.InputDevice) dev; srcDesc = "host(-1)"; }
+                        if (src == null) {
+                            try {
+                                int[] ids = (int[]) hostIm.getClass().getMethod("getInputDeviceIds").invoke(hostIm);
+                                if (ids != null) for (int id : ids) {
+                                    try { Object d2 = hostIm.getClass().getMethod("getInputDevice", int.class).invoke(hostIm, Integer.valueOf(id)); if (d2 instanceof android.view.InputDevice) { src = (android.view.InputDevice) d2; srcDesc = "host(" + id + ")"; break; } } catch (Throwable ig) {}
+                                }
+                            } catch (Throwable ig2) {}
+                        }
+                    }
+                } catch (Throwable th) {
+                    if (!gVirtualKeyboardFixLogged) System.out.println("SystemServerProbe: virtual keyboard fix host query FAIL " + (th.getCause() != null ? th.getCause() : th));
+                }
+            }
+            if (src == null) {
+                for (int i = 0; i < sa.size(); i++) {
+                    Object v = sa.valueAt(i);
+                    if (v instanceof android.view.InputDevice) { src = (android.view.InputDevice) v; srcDesc = "probe(" + sa.keyAt(i) + ")"; break; }
+                }
+            }
+            if (src == null) {
+                if (!gVirtualKeyboardFixLogged) { gVirtualKeyboardFixLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix: no source InputDevice found"); }
+                return;
+            }
+            sa.put(-1, src);
+            try {
+                Object k = Class.forName("android.view.KeyCharacterMap").getMethod("load", int.class).invoke(null, Integer.valueOf(-1));
+                if (k != null) {
+                    gVirtualKeyboardFixed = true;
+                    if (!gVirtualKeyboardFixLogged) {
+                        gVirtualKeyboardFixLogged = true;
+                        System.out.println("SystemServerProbe: virtual keyboard fix installed src=" + srcDesc + " devName=" + src.getName() + " devId=" + src.getId() + " kcm=" + k.getClass().getSimpleName() + " keyboardType=" + Class.forName("android.view.KeyCharacterMap").getMethod("getKeyboardType").invoke(k));
+                        System.out.flush();
+                    }
+                }
+            } catch (Throwable tt) {
+                sa.remove(-1);
+                if (!gVirtualKeyboardFixLogged) {
+                    gVirtualKeyboardFixLogged = true;
+                    Throwable c = tt instanceof java.lang.reflect.InvocationTargetException && tt.getCause() != null ? tt.getCause() : tt;
+                    System.out.println("SystemServerProbe: virtual keyboard fix test FAIL src=" + srcDesc + " :: " + c);
+                }
+            }
+        } catch (Throwable t) {
+            if (!gVirtualKeyboardFixLogged) { gVirtualKeyboardFixLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix FAIL " + t); }
+        }
+    }
+
+    static Object gFakeContentProvider = null;
+    static final IBinder gFakeProviderBinder = new android.os.Binder();
+    static final java.util.Set<String> gFakeProviderLogged = new java.util.HashSet<>();
+    static final java.util.Map<String, String> gFakeSettings = new java.util.concurrent.ConcurrentHashMap<>();
+    static String fakeSettingValue(String key) {
+        if (key == null) return null;
+        String v = gFakeSettings.get(key);
+        if (v != null) return v;
+        if (key.equals("device_provisioned") || key.equals("user_setup_complete") || key.endsWith("_setup_complete")
+                || key.endsWith("_enabled") || key.equals("auto_time") || key.equals("auto_time_zone")
+                || key.equals("accelerometer_rotation") || key.equals("sound_effects_enabled")
+                || key.equals("haptic_feedback_enabled") || key.equals("notification_light_pulse")) return "1";
+        if (key.equals("screen_off_timeout")) return "2147483647";
+        if (key.equals("stay_on_while_plugged_in")) return "7";
+        if (key.startsWith("animator_duration_scale") || key.startsWith("window_animation_scale") || key.startsWith("transition_animation_scale")) return "1.0";
+        if (key.equals("font_scale")) return "1.0";
+        if (key.equals("android_id")) return "silverapk0guest";
+        if (key.equals("bluetooth_name") || key.equals("device_name")) return "SilverAPK GSI";
+        if (key.equals("user_setup_personalization_state")) return "1";
+        if (key.equals("adb_enabled") || key.equals("development_settings_enabled")) return "0";
+        return null;
+    }
+    static Object fakeContentProvider() {
+        if (gFakeContentProvider != null) return gFakeContentProvider;
+        try {
+            final Class<?> icp = Class.forName("android.content.IContentProvider");
+            gFakeContentProvider = java.lang.reflect.Proxy.newProxyInstance(icp.getClassLoader(), new Class<?>[]{icp}, (p, m, a) -> {
+                String mn = m.getName();
+                Class<?> rt = m.getReturnType();
+                try {
+                    if (mn.equals("asBinder")) return gFakeProviderBinder;
+                    if (mn.equals("query")) {
+                        String[] proj = null;
+                        String[] selArgs = null;
+                        android.net.Uri uri = null;
+                        if (a != null) {
+                            boolean gotProj = false, gotArgs = false;
+                            for (Object o : a) {
+                                if (o instanceof android.net.Uri && uri == null) uri = (android.net.Uri) o;
+                                else if (o instanceof String[] && !gotProj) { proj = (String[]) o; gotProj = true; }
+                                else if (o instanceof String[] && !gotArgs) { selArgs = (String[]) o; gotArgs = true; }
+                            }
+                        }
+                        boolean isSettings = uri != null && uri.getAuthority() != null && uri.getAuthority().contains("settings");
+                        if (isSettings) {
+                            String key = (selArgs != null && selArgs.length > 0) ? selArgs[0] : null;
+                            if (key != null && proj != null && proj.length > 0) {
+                                android.database.MatrixCursor c = new android.database.MatrixCursor(proj);
+                                Object[] row = new Object[proj.length];
+                                for (int i = 0; i < proj.length; i++) row[i] = "value".equals(proj[i]) ? fakeSettingValue(key) : null;
+                                try { c.addRow(row); } catch (Throwable ig) {}
+                                return c;
+                            }
+                            String[] cols = (proj != null && proj.length > 0) ? proj : new String[]{"name", "value"};
+                            android.database.MatrixCursor c = new android.database.MatrixCursor(cols);
+                            String[] keys = new String[]{"device_provisioned", "user_setup_complete", "screen_off_timeout", "stay_on_while_plugged_in", "font_scale", "android_id"};
+                            for (String k : keys) {
+                                Object[] row = new Object[cols.length];
+                                for (int i = 0; i < cols.length; i++) {
+                                    if ("name".equals(cols[i])) row[i] = k;
+                                    else if ("value".equals(cols[i])) row[i] = fakeSettingValue(k);
+                                }
+                                try { c.addRow(row); } catch (Throwable ig) {}
+                            }
+                            return c;
+                        }
+                        if (proj == null || proj.length == 0) proj = new String[]{"_id"};
+                        return new android.database.MatrixCursor(proj);
+                    }
+                    if (mn.equals("call")) {
+                        String method = null, key = null;
+                        android.os.Bundle extras = null;
+                        if (a != null) {
+                            int strSeen = 0;
+                            for (Object o : a) {
+                                if (o instanceof android.os.Bundle) extras = (android.os.Bundle) o;
+                                else if (o instanceof String) {
+                                    String ss = (String) o;
+                                    if (strSeen == 0) { /* authority */ }
+                                    else if (strSeen == 1) method = ss;
+                                    else if (strSeen == 2) key = ss;
+                                    strSeen++;
+                                }
+                            }
+                        }
+                        android.os.Bundle out = new android.os.Bundle();
+                        if (method != null && method.toUpperCase(java.util.Locale.US).startsWith("SET")) {
+                            if (key != null && extras != null) {
+                                String val = extras.getString("value");
+                                if (val != null) gFakeSettings.put(key, val);
+                            }
+                            return out;
+                        }
+                        if (key != null) {
+                            String val = fakeSettingValue(key);
+                            if (val != null) out.putString("value", val);
+                        }
+                        return out;
+                    }
+                    if (mn.equals("applyBatch")) return new android.content.ContentProviderResult[0];
+                    if (rt == int.class) return Integer.valueOf(0);
+                    if (rt == long.class) return Long.valueOf(0L);
+                    if (rt == boolean.class) return Boolean.FALSE;
+                    if (rt == float.class) return Float.valueOf(0f);
+                    if (rt == double.class) return Double.valueOf(0d);
+                    if (rt == void.class) return null;
+                    if (rt == android.os.Bundle.class) return new android.os.Bundle();
+                    return null;
+                } catch (Throwable t) { return null; }
+            });
+        } catch (Throwable t) { System.out.println("SystemServerProbe: fake provider create FAIL " + t); }
+        return gFakeContentProvider;
+    }
+    static Object makeFakeProviderHolder(String authority) {
+        try {
+            Class<?> cphCls = Class.forName("android.app.ContentProviderHolder");
+            android.content.pm.ProviderInfo pi = new android.content.pm.ProviderInfo();
+            pi.authority = authority != null ? authority : "fake";
+            pi.packageName = "android";
+            pi.name = "android.content.FakeProvider";
+            pi.exported = true;
+            pi.enabled = true;
+            pi.grantUriPermissions = true;
+            java.lang.reflect.Constructor<?> ctor = cphCls.getConstructor(android.content.pm.ProviderInfo.class);
+            Object holder = ctor.newInstance(pi);
+            java.lang.reflect.Field pf = cphCls.getDeclaredField("provider");
+            pf.setAccessible(true);
+            pf.set(holder, fakeContentProvider());
+            try {
+                java.lang.reflect.Field nf = cphCls.getDeclaredField("noReleaseNeeded");
+                nf.setAccessible(true);
+                nf.setBoolean(holder, true);
+            } catch (Throwable ig) {}
+            return holder;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: fake provider holder FAIL auth=" + authority + " :: " + t);
+            return null;
+        }
+    }
+    static Object gPowerKeepAliveLoggedPlaceholder;
     static boolean gPowerKeepAliveLogged = false;
+
 
     static boolean gWatchdogDisabledLogged = false;
     static void keepGuestAwake() {
+        try { installVirtualKeyboardFix(); } catch (Throwable t) {}
         try {
             Object pb = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "power");
             if (pb == null) return;
@@ -1237,6 +1460,7 @@ public class SystemServerProbe {
     }
     static void startLauncherInProcess() {
         System.out.println("SystemServerProbe: Launcher3 start requested");
+        try { installVirtualKeyboardFix(); } catch (Throwable t) { }
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             java.lang.reflect.Field hf = atCls.getDeclaredField("sMainThreadHandler");
@@ -1471,7 +1695,7 @@ public class SystemServerProbe {
                         try { keepGuestAwake(); } catch (Throwable t) {}
                         kh.postDelayed(this, 10000L);
                     }
-                }, 1000L);
+                }, 100L);
                 System.out.println("SystemServerProbe: guest power keepalive scheduled");
             } catch (Throwable tk) { System.out.println("SystemServerProbe: power keepalive schedule FAIL " + tk); }
         } catch (Throwable t) {
@@ -1940,7 +2164,7 @@ public class SystemServerProbe {
         java.util.List<MirrorPcWindow> wins = new java.util.ArrayList<>();
         java.util.Map<String, android.graphics.Bitmap> bmps = new java.util.HashMap<>();
     }
-    static final int MIRROR_PC_SLOT_COUNT = 3;
+    static final int MIRROR_PC_SLOT_COUNT = 4;
     static final MirrorPcSlot[] gMirrorPcSlots = new MirrorPcSlot[MIRROR_PC_SLOT_COUNT];
     static final Object gMirrorPcLock = new Object();
     static final java.util.ArrayDeque<MirrorPcSlot> gMirrorPcReadyQueue = new java.util.ArrayDeque<>();
@@ -2242,6 +2466,7 @@ public class SystemServerProbe {
             if (gMirrorPcSlots[si].state == 0) { free = gMirrorPcSlots[si]; break; }
         }
         if (!needCapture || free == null) return;
+        boolean staleDue = now - gMirrorLastCaptureNs >= 480000000L;
         gMirrorDirty = false;
         gMirrorLastCaptureNs = now;
         try {
@@ -2303,7 +2528,7 @@ public class SystemServerProbe {
                 gMirrorPcConfigGen++;
             }
             long dirtyMask = 0L;
-            boolean staleRefresh = now - gMirrorLastCaptureNs >= 480000000L;
+            boolean staleRefresh = staleDue;
             boolean allDirty = configChanged || staleRefresh;
             synchronized (gMirrorDrawLock) {
                 for (MirrorPcWindow win : wins) {
@@ -2968,13 +3193,18 @@ public class SystemServerProbe {
         gm.setAccessible(true);
         return gm.invoke(a);
     }
+    static ClassLoader launcherClassLoader() {
+        try { if (gLauncherSuiCl instanceof ClassLoader) return (ClassLoader) gLauncherSuiCl; } catch (Throwable ig) {}
+        try { if (gLauncherActivity != null) return gLauncherActivity.getClass().getClassLoader(); } catch (Throwable ig) {}
+        return SystemServerProbe.class.getClassLoader();
+    }
     static Object launcherStateField(String name) throws Exception {
-        return Class.forName("com.android.launcher3.LauncherState").getField(name).get(null);
+        return Class.forName("com.android.launcher3.LauncherState", true, launcherClassLoader()).getField(name).get(null);
     }
     static String launcherStateName(Object st) {
         if (st == null) return "null";
         try {
-            Class<?> ls = Class.forName("com.android.launcher3.LauncherState");
+            Class<?> ls = Class.forName("com.android.launcher3.LauncherState", true, launcherClassLoader());
             for (java.lang.reflect.Field f : ls.getFields()) {
                 if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == ls && f.get(null) == st) return f.getName();
             }
@@ -2995,7 +3225,7 @@ public class SystemServerProbe {
             String cur = launcherStateName(sm.getClass().getMethod("getState").invoke(sm));
             Object target = launcherStateField(field);
             System.out.println("SystemServerProbe: GuestNav state " + cur + " -> " + field);
-            Class<?> base = Class.forName("com.android.launcher3.statemanager.BaseState");
+            Class<?> base = Class.forName("com.android.launcher3.statemanager.BaseState", true, launcherClassLoader());
             java.lang.reflect.Method go = sm.getClass().getMethod("goToState", base, boolean.class);
             go.invoke(sm, target, Boolean.valueOf(animate));
             System.out.println("SystemServerProbe: GuestNav state now " + currentLauncherState());
@@ -3032,8 +3262,9 @@ public class SystemServerProbe {
                 if (launcherGoTo("NORMAL", true)) { System.out.println("SystemServerProbe: GuestNav BACK -> NORMAL"); return; }
             }
             try {
-                Class<?> af = Class.forName("com.android.launcher3.AbstractFloatingView");
-                java.lang.reflect.Method cl = af.getMethod("closeAllOpenViews", Class.forName("com.android.launcher3.views.ActivityContext"));
+                ClassLoader lcl2 = launcherClassLoader();
+                Class<?> af = Class.forName("com.android.launcher3.AbstractFloatingView", true, lcl2);
+                java.lang.reflect.Method cl = af.getMethod("closeAllOpenViews", Class.forName("com.android.launcher3.views.ActivityContext", true, lcl2));
                 cl.invoke(null, gLauncherActivity);
                 System.out.println("SystemServerProbe: GuestNav BACK -> closeAllOpenViews (state=" + cur + ")");
             } catch (Throwable tf) { System.out.println("SystemServerProbe: GuestNav BACK (state=" + cur + ")"); }
@@ -3191,7 +3422,7 @@ public class SystemServerProbe {
             h.postDelayed(new Runnable() {
                 @Override public void run() {
                     try { mirrorPcTick(); } catch (Throwable t) { }
-                    h.postDelayed(this, 6L);
+                    h.postDelayed(this, 4L);
                 }
             }, 700L);
             scheduleHostInput();
@@ -4139,6 +4370,18 @@ public class SystemServerProbe {
                 }
                 if (name.equals("asBinder")) return holder[0];
                 if (name.equals("setActivityLocusContext")) return null;
+                if (name.equals("getContentProvider")) {
+                    String auth = "unknown";
+                    if (a != null) {
+                        if (a.length > 2 && a[2] instanceof String) auth = (String) a[2];
+                        else for (Object o : a) { if (o instanceof String && !"android".equals(o)) { auth = (String) o; break; } }
+                    }
+                    synchronized (gFakeProviderLogged) {
+                        if (gFakeProviderLogged.add(auth)) System.out.println("SystemServerProbe: fake provider for " + auth + " (no provider process launch)");
+                    }
+                    Object h = makeFakeProviderHolder(auth);
+                    if (h != null) return h;
+                }
                 try {
                     return m.invoke(real, a);
                 } catch (java.lang.reflect.InvocationTargetException ite) {
@@ -4147,8 +4390,14 @@ public class SystemServerProbe {
                     if (c instanceof SecurityException && name.equals("getContentProvider") && msg.contains("does not match caller")) {
                         try {
                             Object[] a2 = (Object[]) a.clone();
-                            for (int ai = 0; ai < a2.length; ai++) {
-                                if ("com.android.systemui".equals(a2[ai])) { a2[ai] = "android"; break; }
+                            // getContentProvider(caller, callingPackage, name, userId, stable): caller uid is 1000 (system),
+                            // so the framework uid check requires callingPackage "android" instead of the guest app package.
+                            boolean replaced = false;
+                            if (a2.length > 1 && a2[1] instanceof String) { a2[1] = "android"; replaced = true; }
+                            if (!replaced) {
+                                for (int ai = 0; ai < a2.length; ai++) {
+                                    if (a2[ai] instanceof String && !"android".equals(a2[ai])) { a2[ai] = "android"; break; }
+                                }
                             }
                             return m.invoke(real, a2);
                         } catch (java.lang.reflect.InvocationTargetException ite2) {
@@ -4345,6 +4594,7 @@ public class SystemServerProbe {
         Field f = sm.getDeclaredField("sServiceManager");
         f.setAccessible(true);
         final Object hostSm = f.get(null);
+        gHostServiceManager = hostSm;
         Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (p, m, a) -> {
             String n = m.getName();
             String key = (a != null && a.length > 0 && a[0] instanceof String) ? (String) a[0] : "";
@@ -4880,8 +5130,27 @@ public class SystemServerProbe {
                 for (int i = 0; i < st.length && i < 6; i++) System.out.println("SystemServerProbe:     at " + st[i]);
                 cc = cc.getCause(); lvl++;
             }
+            System.out.println("SystemServerProbe: resuming main looper to keep guest OS alive");
+            System.out.flush();
+            try {
+                android.os.Looper mainL = android.os.Looper.getMainLooper();
+                if (mainL != null) {
+                    for (int resume = 0; resume < 100000; resume++) {
+                        try {
+                            android.os.Looper.loop();
+                            System.out.println("SystemServerProbe: resumed main looper returned");
+                            break;
+                        } catch (Throwable t2) {
+                            System.out.println("SystemServerProbe: resumed main looper caught " + t2);
+                            StackTraceElement[] st2 = t2.getStackTrace();
+                            for (int i = 0; i < st2.length && i < 8; i++) System.out.println("SystemServerProbe:   at " + st2[i]);
+                            System.out.flush();
+                        }
+                    }
+                }
+            } catch (Throwable tr) { System.out.println("SystemServerProbe: resume main looper FAIL " + tr); }
         }
         System.out.flush();
-        System.exit(0);
+        while (true) { try { Thread.sleep(60000L); } catch (Throwable ig) {} }
     }
 }
