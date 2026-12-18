@@ -4,6 +4,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class SystemServerProbe {
+    static final java.util.Map<String, ClassLoader> gApexLoaders = new java.util.HashMap<>();
     static void resetServiceSingleton(String clsName, String fieldName) {
         try {
             Class<?> c = Class.forName(clsName);
@@ -46,6 +47,14 @@ public class SystemServerProbe {
                 Object ctx = atCls.getMethod("getSystemContext").invoke(at);
                 System.out.println("SystemServerProbe: systemContext=" + ctx);
                 if (ctx != null) {
+                    try {
+                        java.io.File dbDir = new java.io.File(System.getenv("ANDROID_DATA") + "/system_databases");
+                        dbDir.mkdirs();
+                        java.lang.reflect.Field dbDirF = ctx.getClass().getDeclaredField("mDatabasesDir");
+                        dbDirF.setAccessible(true);
+                        dbDirF.set(ctx, dbDir);
+                        System.out.println("SystemServerProbe: redirected systemContext databases dir to " + dbDir);
+                    } catch (Throwable tdb) { System.out.println("SystemServerProbe: redirect databases dir FAIL " + tdb); }
                     java.lang.reflect.Field pmField = ctx.getClass().getDeclaredField("mPackageManager");
                     pmField.setAccessible(true);
                     Object apm = pmField.get(ctx);
@@ -129,6 +138,7 @@ public class SystemServerProbe {
                         try {
                             Object cl = create.invoke(null, path, parent);
                             map.put(path, cl);
+                            if (cl instanceof ClassLoader) gApexLoaders.put(path, (ClassLoader) cl);
                             added++;
                         } catch (Throwable t) {
                             Throwable c = t.getCause() != null ? t.getCause() : t;
@@ -172,8 +182,20 @@ public class SystemServerProbe {
         System.out.println("SystemServerProbe: fake apex active packages=" + list.size());
         return arr;
     }
+    static Object makeFakeHealthInfo(Class<?> hi) throws Exception {
+        Object o = hi.getConstructor().newInstance();
+        for (String fn : new String[]{"batteryLevel","batteryStatus","batteryCapacityLevel","batteryTemperatureTenthsCelsius","batteryVoltageMillivolts","batteryChargeCounterUah","batteryCurrentMicroamps"}) {
+            try { hi.getField(fn).setInt(o, fn.equals("batteryLevel") ? 80 : fn.equals("batteryStatus") ? 2 : fn.equals("batteryCapacityLevel") ? 5 : fn.equals("batteryTemperatureTenthsCelsius") ? 300 : fn.equals("batteryVoltageMillivolts") ? 4200 : 0); } catch (Throwable ignore) {}
+        }
+        for (String fn : new String[]{"batteryPresent","chargerAcOnline"}) {
+            try { hi.getField(fn).setBoolean(o, true); } catch (Throwable ignore) {}
+        }
+        return o;
+    }
     static IBinder makeLocalDual(String ifaceName) throws Exception {
-        Class<?> iface = Class.forName(ifaceName);
+        return makeLocalDual(Class.forName(ifaceName), ifaceName);
+    }
+    static IBinder makeLocalDual(Class<?> iface, String ifaceName) throws Exception {
         final Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface, IBinder.class},
             (p, m, a) -> {
                 String n = m.getName();
@@ -185,9 +207,33 @@ public class SystemServerProbe {
                 if (ifaceName.equals("android.apex.IApexService") && (n.equals("getActivePackages") || n.equals("getAllPackages"))) {
                     try { return makeApexInfos(); } catch (Throwable t) { System.out.println("SystemServerProbe: makeApexInfos FAIL " + t); return null; }
                 }
+                if (ifaceName.equals("android.hardware.health.IHealth") && m.getReturnType().getName().equals("android.hardware.health.HealthInfo")) {
+                    try { return makeFakeHealthInfo(m.getReturnType()); } catch (Throwable t) { System.out.println("SystemServerProbe: makeFakeHealthInfo FAIL " + t); return null; }
+                }
+                if (ifaceName.equals("android.hardware.health.IHealth") && n.equals("registerCallback") && a != null && a.length > 0 && a[0] != null) {
+                    final Object cb = a[0];
+                    final Class<?> cbIface = m.getParameterTypes()[0];
+                    final Class<?> hiCls = Class.forName("android.hardware.health.HealthInfo");
+                    Thread t = new Thread(() -> {
+                        try {
+                            Thread.sleep(100L);
+                            Object hi = makeFakeHealthInfo(hiCls);
+                            Method on = cbIface.getMethod("healthInfoChanged", hiCls);
+                            on.invoke(cb, hi);
+                            System.out.println("SystemServerProbe: delivered fake HealthInfo callback");
+                        } catch (Throwable e) {
+                            System.out.println("SystemServerProbe: HealthInfo callback FAIL " + e);
+                        }
+                    }, "FakeHealthCallback");
+                    t.setDaemon(true); t.start();
+                    return null;
+                }
                 if (ifaceName.equals("android.os.IIdmap2")) {
                     if (n.equals("getIdmapPath")) return "/data/local/tmp/silver-no-idmap";
                     if (java.util.List.class.isAssignableFrom(m.getReturnType())) return new java.util.ArrayList<>();
+                }
+                if (ifaceName.equals("com.android.internal.telephony.ICarrierConfigLoader") && m.getReturnType().getName().equals("android.os.PersistableBundle")) {
+                    return new android.os.PersistableBundle();
                 }
                 if (m.getDeclaringClass().getName().equals("android.os.IBinder")) {
                     if (n.equals("asBinder")) return p;
@@ -217,6 +263,12 @@ public class SystemServerProbe {
     public static void main(String[] args) throws Exception {
         String libDir = System.getenv("NATIVE_LIB_DIR");
         System.out.println("SystemServerProbe: libDir=" + libDir);
+        Thread.setDefaultUncaughtExceptionHandler((th, ex) -> {
+            System.out.println("SystemServerProbe: UNCAUGHT in " + th.getName() + ": " + ex);
+            StackTraceElement[] st = ex.getStackTrace();
+            for (int ii = 0; ii < st.length && ii < 8; ii++) System.out.println("SystemServerProbe:   uncaught at " + st[ii]);
+        });
+        preloadApexServiceClassLoaders();
         Thread diag = new Thread(() -> {
             try { Thread.sleep(45000L); } catch (InterruptedException ie) { return; }
             System.out.println("SystemServerProbe: DIAG thread dump");
@@ -305,6 +357,7 @@ public class SystemServerProbe {
             }
             if (n.equals("isDeclared")) return Boolean.TRUE;
             if (n.equals("registerForNotifications") || n.equals("unregisterForNotifications")) return null;
+            if (n.equals("getDeclaredInstances")) return new String[0];
             if (n.equals("getService2") || n.equals("checkService2")) {
                 if (localSvcs.containsKey(key)) return localSvcs.get(key);
                 if (key.equals("permissionmgr") || key.equals("permission_checker")) {
@@ -350,7 +403,12 @@ public class SystemServerProbe {
         try {
             Class<?> lth = Class.forName("android.util.Log$TerribleFailureHandler");
             Object handler = Proxy.newProxyInstance(lth.getClassLoader(), new Class<?>[]{lth}, (p, m, a) -> {
-                System.out.println("SystemServerProbe: WTF handler called: " + (a != null && a.length > 0 ? a[0] : "?"));
+                System.out.println("SystemServerProbe: WTF handler called: " + (a != null && a.length > 0 ? a[0] : "?") + (a != null && a.length > 1 ? " : " + a[1] : ""));
+                if (a != null && a.length > 1 && a[1] instanceof Throwable) {
+                    Throwable wt = (Throwable) a[1];
+                    StackTraceElement[] ws = wt.getStackTrace();
+                    for (int wi = 0; wi < ws.length && wi < 8; wi++) System.out.println("SystemServerProbe:   wtf at " + ws[wi]);
+                }
                 return null;
             });
             Class<?> logCls = Class.forName("android.util.Log");
@@ -388,14 +446,37 @@ public class SystemServerProbe {
             System.out.println("SystemServerProbe: fake network_management FAIL " + c);
         }
         try {
-            IBinder dnsresolverBinder = makeLocalDual("android.net.connectivity.android.net.IDnsResolver");
+            ClassLoader connLoader = gApexLoaders.get("/apex/com.android.tethering/javalib/service-connectivity.jar");
+            if (connLoader == null) connLoader = SystemServerProbe.class.getClassLoader();
+            Class<?> dnsIface = Class.forName("android.net.connectivity.android.net.IDnsResolver", true, connLoader);
+            IBinder dnsresolverBinder = makeLocalDual(dnsIface, dnsIface.getName());
             Method addSvcDns = sm.getMethod("addService", String.class, IBinder.class);
             addSvcDns.setAccessible(true);
             addSvcDns.invoke(null, "dnsresolver", dnsresolverBinder);
-            System.out.println("SystemServerProbe: published fake dnsresolver service");
+            System.out.println("SystemServerProbe: published fake dnsresolver service ifaceLoader=" + dnsIface.getClassLoader());
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("SystemServerProbe: fake dnsresolver FAIL " + c);
+        }
+        try {
+            IBinder telecomBinder = makeLocalDual("com.android.internal.telecom.ITelecomService");
+            Method addSvcTelecom = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcTelecom.setAccessible(true);
+            addSvcTelecom.invoke(null, "telecom", telecomBinder);
+            System.out.println("SystemServerProbe: published fake telecom service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake telecom FAIL " + c);
+        }
+        try {
+            IBinder isubBinder = makeLocalDual("com.android.internal.telephony.ISub");
+            Method addSvcIsub = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcIsub.setAccessible(true);
+            addSvcIsub.invoke(null, "isub", isubBinder);
+            System.out.println("SystemServerProbe: published fake isub service");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake isub FAIL " + c);
         }
         try {
             IBinder netdBinder = makeLocalDual("android.net.INetd");
@@ -427,6 +508,23 @@ public class SystemServerProbe {
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("SystemServerProbe: fake jobscheduler FAIL " + c);
+        }
+        String[][] fakeTelephony = {
+            {"phone", "com.android.internal.telephony.ITelephony"},
+            {"telephony.registry", "com.android.internal.telephony.ITelephonyRegistry"},
+            {"carrier_config", "com.android.internal.telephony.ICarrierConfigLoader"},
+        };
+        for (String[] ft : fakeTelephony) {
+            try {
+                IBinder tb = makeLocalDual(ft[1]);
+                Method addSvcT = sm.getMethod("addService", String.class, IBinder.class);
+                addSvcT.setAccessible(true);
+                addSvcT.invoke(null, ft[0], tb);
+                System.out.println("SystemServerProbe: published fake " + ft[0] + " service");
+            } catch (Throwable t) {
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                System.out.println("SystemServerProbe: fake " + ft[0] + " FAIL " + c);
+            }
         }
         } catch (Throwable t) {
             System.out.println("SystemServerProbe: install WTF handler FAIL " + t);
@@ -522,6 +620,13 @@ public class SystemServerProbe {
                                 asf.setAccessible(true); asf.set(info, modes);
                                 java.lang.reflect.Field scf = diCls.getDeclaredField("supportedColorModes");
                                 scf.setAccessible(true); scf.set(info, new int[]{0});
+                                try {
+                                    Class<?> daCls = Class.forName("android.view.DisplayAddress$Physical");
+                                    java.lang.reflect.Constructor<?> daCtor = daCls.getDeclaredConstructor(long.class);
+                                    daCtor.setAccessible(true);
+                                    Object addr = daCtor.newInstance(1L);
+                                    setField(info, "address", addr);
+                                } catch (Throwable ta) { System.out.println("SystemServerProbe: fake display address FAIL " + ta); }
                                 setField(info, "name", "Built-in Screen");
                                 setField(info, "uniqueId", "local:0");
                                 setField(info, "ownerPackageName", "android");
@@ -548,6 +653,36 @@ public class SystemServerProbe {
                                 setFieldBool(ld, "mCanHostTasks", true);
                                 setFieldInt(ld, "mDevicePosition", 0);
                                 setFieldInt(ld, "mLeadDisplayId", -1);
+                                try {
+                                    Class<?> ddiCls = Class.forName("com.android.server.display.DisplayDeviceInfo");
+                                    Object ddi = ddiCls.getConstructor().newInstance();
+                                    setField(ddi, "name", "Built-in Screen");
+                                    setField(ddi, "uniqueId", "local:0");
+                                    setFieldInt(ddi, "width", 1240); setFieldInt(ddi, "height", 2772);
+                                    setFieldInt(ddi, "densityDpi", 480);
+                                    setFieldFloat(ddi, "xDpi", 440.0f); setFieldFloat(ddi, "yDpi", 440.0f);
+                                    setFieldInt(ddi, "modeId", 1); setFieldInt(ddi, "defaultModeId", 1);
+                                    setFieldFloat(ddi, "renderFrameRate", 60.0f);
+                                    setFieldInt(ddi, "type", 1); setFieldInt(ddi, "state", 2);
+                                    setFieldInt(ddi, "colorMode", 0);
+                                    setField(ddi, "supportedColorModes", new int[]{0});
+                                    setField(ddi, "supportedModes", modes);
+                                    setField(ddi, "address", Class.forName("android.view.DisplayAddress").getMethod("fromPhysicalDisplayId", long.class).invoke(null, 1L));
+                                    setFieldLong(ddi, "presentationDeadlineNanos", 16666666L);
+                                    Class<?> atCls = Class.forName("android.app.ActivityThread");
+                                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                                    Object ctx = atCls.getMethod("getSystemContext").invoke(at);
+                                    Class<?> flagsCls = Class.forName("com.android.server.display.feature.DisplayManagerFlags");
+                                    Object flags = flagsCls.getConstructor().newInstance();
+                                    Class<?> ddcCls = Class.forName("com.android.server.display.DisplayDeviceConfig");
+                                    Object cfg = ddcCls.getMethod("create", android.content.Context.class, boolean.class, flagsCls).invoke(null, ctx, false, flags);
+                                    Class<?> fddCls = Class.forName("silver.stub.FakeDisplayDevice");
+                                    java.lang.reflect.Constructor<?> fddCtor = fddCls.getConstructor(android.content.Context.class, IBinder.class, ddiCls, ddcCls);
+                                    Object dev = fddCtor.newInstance(ctx, new android.os.Binder(), ddi, cfg);
+                                    setField(ld, "mPrimaryDisplayDevice", dev);
+                                    setField(ld, "mPrimaryDisplayDeviceInfo", ddi);
+                                    System.out.println("SystemServerProbe: injected fake DisplayDevice into LogicalDisplay");
+                                } catch (Throwable td) { System.out.println("SystemServerProbe: fake DisplayDevice FAIL " + td); }
                             } catch (Throwable t) { System.out.println("SystemServerProbe: allocate LogicalDisplay FAIL " + t); }
                             if (mapper != null && ld != null) {
                                 try {
@@ -577,15 +712,54 @@ public class SystemServerProbe {
         }, "FakeDisplayInjector");
         fakeDisplayThread.setDaemon(true);
         fakeDisplayThread.start();
-        preloadApexServiceClassLoaders();
+        Thread fontFixer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 800; i++) {
+                    Thread.sleep(100L);
+                    try {
+                        Class<?> fmiCls = Class.forName("com.android.server.graphics.fonts.FontManagerInternal");
+                        Class<?> lsCls = Class.forName("com.android.server.LocalServices");
+                        Object fmi = lsCls.getMethod("getService", Class.class).invoke(null, fmiCls);
+                        if (fmi != null) {
+                            java.lang.reflect.Field outer = fmi.getClass().getDeclaredField("this$0");
+                            outer.setAccessible(true);
+                            Object lc = outer.get(fmi);
+                            java.lang.reflect.Field futF = lc.getClass().getDeclaredField("mServiceStarted");
+                            futF.setAccessible(true);
+                            java.util.concurrent.CompletableFuture fut = (java.util.concurrent.CompletableFuture) futF.get(lc);
+                            if (fut != null && !fut.isDone()) {
+                                Thread.sleep(1500L);
+                                if (!fut.isDone()) {
+                                    fut.complete(null);
+                                    System.out.println("SystemServerProbe: completed FontManagerService mServiceStarted future");
+                                }
+                            }
+                            return;
+                        }
+                    } catch (Throwable ignore) { }
+                }
+            } catch (Throwable t) { System.out.println("SystemServerProbe: fontFixer FAIL " + t); }
+        }, "FontFutureFixer");
+        fontFixer.setDaemon(true);
+        fontFixer.start();
         try {
-            Class<?> cfi = Class.forName("android.net.ConnectivityFrameworkInitializer");
-            cfi.getMethod("registerServiceWrappers").invoke(null);
-            System.out.println("SystemServerProbe: registered ConnectivityFrameworkInitializer service wrappers");
-        } catch (Throwable t) {
-            Throwable c = t.getCause() != null ? t.getCause() : t;
-            System.out.println("SystemServerProbe: ConnectivityFrameworkInitializer FAIL " + c);
-        }
+            java.io.File dbDir = new java.io.File(System.getenv("ANDROID_DATA") + "/system_databases");
+            dbDir.mkdirs();
+            Class<?> atCls2 = Class.forName("android.app.ActivityThread");
+            Object at2 = atCls2.getMethod("currentActivityThread").invoke(null);
+            Object sysCtx2 = atCls2.getMethod("getSystemContext").invoke(at2);
+            java.lang.reflect.Field dbDirF = Class.forName("android.app.ContextImpl").getDeclaredField("mDatabasesDir");
+            dbDirF.setAccessible(true);
+            dbDirF.set(sysCtx2, dbDir);
+            System.out.println("SystemServerProbe: redirected systemContext databases dir to " + dbDir);
+        } catch (Throwable td) { System.out.println("SystemServerProbe: redirect databases dir FAIL " + td); }
+        try {
+            java.io.File fakeFrp = new java.io.File(System.getenv("ANDROID_DATA") + "/fake_frp");
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(fakeFrp, "rw");
+            if (raf.length() < 102400L) raf.setLength(102400L);
+            raf.close();
+            System.out.println("SystemServerProbe: prepared fake_frp size=" + fakeFrp.length() + " path=" + fakeFrp.getAbsolutePath());
+        } catch (Throwable tf) { System.out.println("SystemServerProbe: prepare fake_frp FAIL " + tf); }
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
         Class<?> ss = Class.forName("com.android.server.SystemServer");

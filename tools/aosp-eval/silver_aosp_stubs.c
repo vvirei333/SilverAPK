@@ -2,6 +2,8 @@
 #include <jni.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+extern int __system_property_get(const char *, char *);
 static void install_native_input_stubs(JNIEnv *env);
 
 static jobject g_fake_health = NULL;
@@ -71,13 +73,60 @@ static void hook_system_properties_native_set(JNIEnv *env, jclass clazz, jstring
     (void)env; (void)clazz; (void)key; (void)val;
 }
 
+static jstring hook_system_properties_native_get(JNIEnv *env, jclass clazz, jstring key, jstring def) {
+    (void)clazz;
+    if (key == NULL) return def;
+    const char *k = (*env)->GetStringUTFChars(env, key, NULL);
+    if (k == NULL) return def;
+    jstring out = NULL;
+    if (strcmp(k, "ro.frp.pst") == 0) {
+        out = (*env)->NewStringUTF(env, "/data/user/0/dev.silver.shell/files/fake_frp");
+    } else {
+        char buf[256]; buf[0] = 0;
+        int len = __system_property_get(k, buf);
+        if (len > 0) out = (*env)->NewStringUTF(env, buf);
+        else out = def;
+    }
+    (*env)->ReleaseStringUTFChars(env, key, k);
+    return out;
+}
+
+static jboolean hook_system_properties_native_get_boolean(JNIEnv *env, jclass clazz, jstring key, jboolean def) {
+    (void)clazz;
+    if (key == NULL) return def;
+    const char *k = (*env)->GetStringUTFChars(env, key, NULL);
+    if (k == NULL) return def;
+    jboolean out = def;
+    if (strcmp(k, "ro.gsid.image_running") == 0) {
+        out = JNI_FALSE;
+    } else {
+        char buf[256]; buf[0] = 0;
+        int len = __system_property_get(k, buf);
+        if (len > 0) {
+            out = (strcmp(buf, "1") == 0 || strcmp(buf, "y") == 0 || strcmp(buf, "yes") == 0 ||
+                   strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0) ? JNI_TRUE : JNI_FALSE;
+        }
+    }
+    (*env)->ReleaseStringUTFChars(env, key, k);
+    return out;
+}
+
+static jlong hook_pdb_native_get_block_device_size(JNIEnv *env, jclass clazz, jstring path) {
+    (void)env; (void)clazz; (void)path;
+    return 102400L;
+}
+
 JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeInstallSystemPropertiesHook(
     JNIEnv *env, jclass clazz) {
     (void)clazz;
     jclass sp = (*env)->FindClass(env, "android/os/SystemProperties");
     if (sp == NULL) return;
-    JNINativeMethod m = {"native_set", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)hook_system_properties_native_set};
-    jint rc = (*env)->RegisterNatives(env, sp, &m, 1);
+    JNINativeMethod m[] = {
+        {"native_set", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)hook_system_properties_native_set},
+        {"native_get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (void *)hook_system_properties_native_get},
+        {"native_get_boolean", "(Ljava/lang/String;Z)Z", (void *)hook_system_properties_native_get_boolean},
+    };
+    jint rc = (*env)->RegisterNatives(env, sp, m, 3);
     if (rc != 0) {
         jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
         if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives SystemProperties.native_set failed");
@@ -123,6 +172,24 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
     if (rc != 0) {
         jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
         if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives SystemServer.startMemtrackProxyService failed");
+    }
+    jclass pdb = (*env)->FindClass(env, "com/android/server/pdb/PersistentDataBlockService");
+    if (pdb != NULL) {
+        JNINativeMethod pm = {"nativeGetBlockDeviceSize", "(Ljava/lang/String;)J", (void *)hook_pdb_native_get_block_device_size};
+        jint prc = (*env)->RegisterNatives(env, pdb, &pm, 1);
+        fprintf(stderr, "SYSHOOK: PersistentDataBlockService.nativeGetBlockDeviceSize rc=%d\n", prc);
+    } else {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "SYSHOOK: PersistentDataBlockService class not found\n");
+    }
+    jclass ecst = (*env)->FindClass(env, "com/android/server/soundtrigger_middleware/ExternalCaptureStateTracker");
+    if (ecst != NULL) {
+        JNINativeMethod cm = {"connect", "()V", (void *)hook_noop_void};
+        jint crc = (*env)->RegisterNatives(env, ecst, &cm, 1);
+        fprintf(stderr, "SYSHOOK: ExternalCaptureStateTracker.connect noop rc=%d\n", crc);
+    } else {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "SYSHOOK: ExternalCaptureStateTracker class not found\n");
     }
 }
 
