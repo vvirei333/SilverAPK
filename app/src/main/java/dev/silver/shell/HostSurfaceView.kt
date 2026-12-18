@@ -124,8 +124,10 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     private fun renderLoop(holder: SurfaceHolder) {
+        var lastStatusWrite = 0L
         while (running) {
             var canvas: Canvas? = null
+            var drew = false
             try {
                 val shouldDraw = synchronized(lock) {
                     refreshMirrorFrame()
@@ -138,6 +140,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     if (canvas != null) {
                         drawFrame(canvas)
                         frame++
+                        drew = true
                     }
                     synchronized(lock) {
                         mirrorDirty = false
@@ -151,19 +154,23 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             } finally {
                 if (canvas != null) runCatching { holder.unlockCanvasAndPost(canvas) }
             }
-            synchronized(lock) {
-                runCatching {
-                    statusFile.writeText(
-                        "state=running size=${width}x${height} frame=$frame " +
-                            "dev=${if (shared != null) "mapped" else "missing"} " +
-                            "guest=${guestW}x${guestH} seq=$lastSeq " +
-                            "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
-                            "mirrorFrames=$mirrorFrames\n",
-                    )
+            val now = System.currentTimeMillis()
+            if (now - lastStatusWrite >= 500L) {
+                lastStatusWrite = now
+                synchronized(lock) {
+                    runCatching {
+                        statusFile.writeText(
+                            "state=running size=${width}x${height} frame=$frame " +
+                                "dev=${if (shared != null) "mapped" else "missing"} " +
+                                "guest=${guestW}x${guestH} seq=$lastSeq " +
+                                "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
+                                "mirrorFrames=$mirrorFrames\n",
+                        )
+                    }
                 }
             }
             try {
-                Thread.sleep(16)
+                Thread.sleep(if (drew) 16L else 66L)
             } catch (_: InterruptedException) {
                 break
             }

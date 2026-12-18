@@ -297,6 +297,9 @@ public class SystemServerProbe {
         return null;
     }
     static volatile Object gSuiApp;
+    static volatile Object gStateController;
+    static volatile Object gShadeController;
+    static volatile Object gCentralSurfaces;
     static volatile boolean gSuiScheduled;
     static void printThrowableChain(String tag, Throwable t) {
         Throwable c = t;
@@ -987,8 +990,14 @@ public class SystemServerProbe {
         try {
             gMirrorCanvas.drawColor(android.graphics.Color.BLACK);
             int drawn = 0;
+            StringBuilder winInfo = new StringBuilder();
             for (MirrorPcWindow win : gMirrorPcWindows) {
                 if (!win.ok || win.bmp == null) continue;
+                long sum = 0; int[] tmp = new int[win.bmp.getWidth() * win.bmp.getHeight()];
+                win.bmp.getPixels(tmp, 0, win.bmp.getWidth(), 0, 0, win.bmp.getWidth(), win.bmp.getHeight());
+                int rgbNZ = 0;
+                for (int pxi : tmp) { if ((pxi & 0x00FFFFFF) != 0) rgbNZ++; }
+                winInfo.append(win.title).append(":rgbNZ=").append(rgbNZ).append(" ");
                 gMirrorCanvas.drawBitmap(win.bmp, (float) win.left, (float) win.top, null);
                 drawn++;
             }
@@ -996,7 +1005,7 @@ public class SystemServerProbe {
             int nonBlack = 0;
             for (int pi = 0; pi < gMirrorPixels.length; pi++) if ((gMirrorPixels[pi] & 0x00FFFFFF) != 0) nonBlack++;
             long latencyMs = (System.nanoTime() - gMirrorPcStartNs) / 1000000L;
-            mirrorWriteCurrentFrame(nonBlack, drawn, "pc=" + gMirrorPcOk + "/" + gMirrorPcTotal + " latencyMs=" + latencyMs, t0);
+            mirrorWriteCurrentFrame(nonBlack, drawn, "pc=" + gMirrorPcOk + "/" + gMirrorPcTotal + " latencyMs=" + latencyMs + " " + winInfo.toString().trim(), t0);
         } catch (Throwable t) {
             if (!gMirrorFailedLogged) { gMirrorFailedLogged = true; System.out.println("SystemServerProbe: Mirror PC compose FAIL " + t); t.printStackTrace(System.out); System.out.flush(); }
         }
@@ -1099,27 +1108,291 @@ public class SystemServerProbe {
     }
 
     static boolean gShadeExpandTried;
-    static void tryExpandShade() {
+    static Object shadeFindFieldType(Object obj, String typeSubstr, int depth) {
+        if (obj == null || depth > 3) return null;
+        for (Class<?> cc = obj.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) {
+            for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                String tn = f.getType().getName();
+                if (!tn.contains(typeSubstr)) continue;
+                try { f.setAccessible(true); return f.get(obj); } catch (Throwable ig) {}
+            }
+        }
+        return null;
+    }
+    static Object shadeFindField(Object obj, String nameSubstr) {
+        if (obj == null) return null;
+        for (Class<?> cc = obj.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) {
+            for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!f.getName().contains(nameSubstr)) continue;
+                try { f.setAccessible(true); return f.get(obj); } catch (Throwable ig) {}
+            }
+        }
+        return null;
+    }
+    static String shadeObjName(Object o) { return o == null ? "null" : o.getClass().getName(); }
+    static Object getShadePanel() {
+        if (gShadeController != null) {
+            try { return gShadeController.getClass().getMethod("getNpvc").invoke(gShadeController); } catch (Throwable ig) {}
+            Object lazy = shadeFindField(gShadeController, "mNpvc");
+            if (lazy != null) { try { return lazy.getClass().getMethod("get").invoke(lazy); } catch (Throwable ig) {} }
+        }
+        Object p = shadeFindFieldType(gShadeController, "NotificationPanelViewController", 1);
+        if (p == null) p = shadeFindFieldType(gCentralSurfaces, "NotificationPanelViewController", 2);
+        return p;
+    }
+    static Object getShadeWindowCtrl() {
+        Object w = shadeFindFieldType(gShadeController, "NotificationShadeWindowController", 2);
+        if (w == null) w = shadeFindFieldType(gCentralSurfaces, "NotificationShadeWindowController", 2);
+        return w;
+    }
+    static Object getShadeWindowViewController() {
+        Object lazy = shadeFindField(gShadeController, "mNotifShadeWindowViewController");
+        if (lazy == null) lazy = shadeFindField(gCentralSurfaces, "mNotificationShadeWindowViewControllerLazy");
+        if (lazy == null) return null;
+        try { if (lazy.getClass().getName().startsWith("dagger.")) return lazy.getClass().getMethod("get").invoke(lazy); } catch (Throwable t) {}
+        return lazy;
+    }
+    static Object getShadePanelController() {
+        Object wvc = getShadeWindowViewController();
+        if (wvc == null) return null;
+        Object p = shadeFindFieldType(wvc, "NotificationPanelViewController", 1);
+        if (p != null) return p;
+        for (Class<?> cc = wvc.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) {
+            for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType().getName().contains("PanelViewController")) {
+                    try { f.setAccessible(true); return f.get(wvc); } catch (Throwable ig) {}
+                }
+            }
+        }
+        return null;
+    }
+    static String describeView(android.view.View v) {
+        if (v == null) return "null";
+        return v.getClass().getSimpleName() + "{vis=" + v.getVisibility() + ",a=" + v.getAlpha() + "," + v.getWidth() + "x" + v.getHeight() + ",y=" + v.getY() + ",ty=" + v.getTranslationY() + "}";
+    }
+    static void logShadeState(String tag) {
+        try {
+            Object state = null;
+            if (gStateController != null) {
+                try { state = gStateController.getClass().getMethod("getState").invoke(gStateController); } catch (Throwable t) { state = "ERR:" + t; }
+            }
+            String constants = "";
+            try {
+                ClassLoader scl = gStateController != null ? gStateController.getClass().getClassLoader() : SystemServerProbe.class.getClassLoader();
+                Class<?> sbCls = Class.forName("com.android.systemui.statusbar.StatusBarState", false, scl);
+                StringBuilder cs = new StringBuilder();
+                for (java.lang.reflect.Field f : sbCls.getFields()) {
+                    if (f.getType() == int.class) { try { cs.append(f.getName()).append("=").append(f.getInt(null)).append(" "); } catch (Throwable ig) {} }
+                }
+                constants = cs.toString();
+            } catch (Throwable t) { constants = "ERR:" + t; }
+            Object panelCtrl = getShadePanel();
+            Object expFrac = null;
+            if (panelCtrl != null) {
+                try { expFrac = panelCtrl.getClass().getMethod("getExpandedFraction").invoke(panelCtrl); } catch (Throwable t) {
+                    Object f = shadeFindField(panelCtrl, "ExpandedFraction");
+                    expFrac = f instanceof Float ? f : "noMethod/" + panelCtrl.getClass().getSimpleName();
+                }
+            }
+            String scFlags = "";
+            if (gShadeController != null) {
+                scFlags = " expandedVisible=" + shadeFindField(gShadeController, "mExpandedVisible") + " lockscreenOrShadeVisible=" + shadeFindField(gShadeController, "mLockscreenOrShadeVisible");
+            }
+            String wcFlags = "";
+            Object winCtrl = getShadeWindowCtrl();
+            if (winCtrl != null) {
+                for (Class<?> cc = winCtrl.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) {
+                    for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                        String nl = f.getName().toLowerCase();
+                        if (nl.contains("visible") || nl.contains("showing") || nl.contains("panel") || nl.contains("force") || nl.contains("attach")) {
+                            try { f.setAccessible(true); Object v = f.get(winCtrl); wcFlags += " " + f.getName() + "=" + v; } catch (Throwable ig) {}
+                        }
+                    }
+                }
+            }
+            android.view.View shadeRoot = findRootViewByTitle("NotificationShade");
+            android.view.View panelView = shadeRoot == null ? null : mirrorFindClass(shadeRoot, "com.android.systemui.shade.NotificationPanelView", 0);
+            android.view.View qsCompose = panelView == null ? null : mirrorFindClass(panelView, "androidx.compose.ui.platform.ComposeView", 0);
+            android.view.View qsAndroid = panelView == null ? null : mirrorFindClass(panelView, "androidx.compose.ui.platform.AndroidComposeView", 0);
+            String peiInfo = "";
+            try {
+                Object wvc2 = getShadeWindowViewController();
+                Object pei = wvc2 == null ? null : shadeFindField(wvc2, "mPanelExpansionInteractor");
+                if (pei != null) {
+                    for (java.lang.reflect.Method m : pei.getClass().getMethods()) {
+                        String mn = m.getName().toLowerCase();
+                        if (m.getParameterCount() == 0 && m.getReturnType() != void.class && (mn.contains("expand") || mn.contains("fraction") || mn.contains("visible"))) {
+                            try { peiInfo += " " + m.getName() + "=" + m.invoke(pei); } catch (Throwable ig) {}
+                        }
+                    }
+                }
+            } catch (Throwable t) { peiInfo = " ERR:" + t; }
+            System.out.println("SystemServerProbe: ShadeState[" + tag + "] state=" + state + " constants[" + constants.trim() + "] expPanel=" + expFrac + " panelCtrl=" + shadeObjName(panelCtrl) + " shadeCtrl=" + shadeObjName(gShadeController) + " scFlags[" + scFlags.trim() + "] winCtrl=" + shadeObjName(winCtrl) + " wcFlags[" + wcFlags.trim() + "] pei[" + peiInfo.trim() + "]");
+            System.out.println("SystemServerProbe: ShadeViews[" + tag + "] rootView=" + describeView(shadeRoot) + " panelView=" + describeView(panelView) + " qsCompose=" + describeView(qsCompose) + " qsAndroid=" + describeView(qsAndroid));
+        } catch (Throwable t) { System.out.println("SystemServerProbe: ShadeState[" + tag + "] FAIL " + t); t.printStackTrace(System.out); }
+        System.out.flush();
+    }
+    static void tryExpandShadeMain() {
         if (gShadeExpandTried) return;
         gShadeExpandTried = true;
         try {
             IBinder sb = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "statusbar");
-            System.out.println("SystemServerProbe: Shade statusbar binder=" + sb + " cls=" + (sb == null ? null : sb.getClass().getName()));
-            if (sb == null) return;
+            if (sb == null) { System.out.println("SystemServerProbe: Shade no statusbar service"); return; }
             Class<?> iface = Class.forName("com.android.internal.statusbar.IStatusBarService");
             Object svc = Class.forName("com.android.internal.statusbar.IStatusBarService$Stub").getMethod("asInterface", IBinder.class).invoke(null, sb);
-            System.out.println("SystemServerProbe: Shade svc=" + svc + " cls=" + svc.getClass().getName());
-            for (java.lang.reflect.Method m : iface.getMethods()) {
-                String n = m.getName();
-                if (n.toLowerCase().contains("expand") || n.toLowerCase().contains("shade") || n.toLowerCase().contains("panel")) {
-                    System.out.println("SystemServerProbe: Shade method " + m);
-                    if (m.getParameterCount() == 0 && (n.equals("expandNotificationsPanel") || n.equals("expandSettingsPanel"))) {
-                        try { Object r = m.invoke(svc); System.out.println("SystemServerProbe: Shade invoked " + n + " -> " + r); }
-                        catch (Throwable t) { Throwable c = t.getCause() != null ? t.getCause() : t; System.out.println("SystemServerProbe: Shade invoke " + n + " ERR " + c); }
+            try { Object r = iface.getMethod("expandNotificationsPanel").invoke(svc); System.out.println("SystemServerProbe: Shade expandNotificationsPanel on main -> " + r); }
+            catch (Throwable t) { Throwable c = t.getCause() != null ? t.getCause() : t; System.out.println("SystemServerProbe: Shade expand ERR " + c); }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: Shade expand FAIL " + t); }
+        System.out.flush();
+    }
+    static void logShadeMethodProbe() {
+        try {
+            Object panel = getShadePanel();
+            if (panel != null) {
+                System.out.println("SystemServerProbe: Shade panel " + panel.getClass().getName());
+                int n = 0;
+                for (java.lang.reflect.Method m : panel.getClass().getDeclaredMethods()) {
+                    if (m.getParameterCount() <= 1 && (m.getName().toLowerCase().contains("expand") || m.getName().toLowerCase().contains("fraction") || m.getName().toLowerCase().contains("touch"))) {
+                        System.out.println("SystemServerProbe: Shade panelMethod " + m.getName() + "(" + m.getParameterCount() + ") " + java.util.Arrays.toString(m.getParameterTypes()));
+                        if (++n > 20) break;
                     }
                 }
             }
-        } catch (Throwable t) { System.out.println("SystemServerProbe: Shade FAIL " + t); t.printStackTrace(System.out); }
+            Object sc = gShadeController;
+            if (sc != null) {
+                System.out.println("SystemServerProbe: Shade ctrl fields:");
+                for (Class<?> cc = sc.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    String nl = f.getName().toLowerCase();
+                    if (nl.contains("panel") || nl.contains("window") || nl.contains("visible") || nl.contains("show") || nl.contains("expanded") || nl.contains("keyguard")) System.out.println("SystemServerProbe:   sc." + f.getName() + " : " + f.getType().getName());
+                }
+            }
+            Object central = gCentralSurfaces;
+            if (central != null) {
+                System.out.println("SystemServerProbe: Shade central fields:");
+                for (Class<?> cc = central.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    String nl = f.getName().toLowerCase();
+                    if (nl.contains("panel") || nl.contains("window") || nl.contains("visible") || nl.contains("show") || nl.contains("expanded") || nl.contains("keyguard")) System.out.println("SystemServerProbe:   central." + f.getName() + " : " + f.getType().getName());
+                }
+            }
+            Object wvc = getShadeWindowViewController();
+            if (wvc != null) {
+                System.out.println("SystemServerProbe: Shade wvc=" + wvc.getClass().getName());
+                for (Class<?> cc = wvc.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                    if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) && (f.getName().toLowerCase().contains("panel") || f.getName().toLowerCase().contains("touch") || f.getName().toLowerCase().contains("root"))) System.out.println("SystemServerProbe:   wvc." + f.getName() + " : " + f.getType().getName());
+                }
+            }
+            Object wc = getShadeWindowCtrl();
+            if (wc != null) {
+                System.out.println("SystemServerProbe: Shade winCtrl methods:");
+                int k = 0;
+                for (java.lang.reflect.Method m : wc.getClass().getMethods()) {
+                    String n = m.getName().toLowerCase();
+                    if (m.getParameterCount() <= 1 && (n.contains("show") || n.contains("visib") || n.contains("force") || n.contains("panel") || n.contains("attach"))) { System.out.println("SystemServerProbe:   wc." + m.getName() + "(" + m.getParameterCount() + ") " + java.util.Arrays.toString(m.getParameterTypes())); if (++k > 25) break; }
+                }
+            }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: Shade probe FAIL " + t); }
+        System.out.flush();
+    }
+    static void dispatchSwipe(final android.view.View root, final boolean hold, final long upDelayMs) {
+        try {
+            final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+            final long downTime = android.os.SystemClock.uptimeMillis();
+            final float x = 620f;
+            final float yStart = 2600f, yEnd = 150f;
+            final int steps = 12;
+            final int dur = 240;
+            for (int i = 0; i <= steps; i++) {
+                final int idx = i;
+                h.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            float y = yStart + (yEnd - yStart) * idx / (float) steps;
+                            long t = android.os.SystemClock.uptimeMillis();
+                            int action = idx == 0 ? android.view.MotionEvent.ACTION_DOWN : android.view.MotionEvent.ACTION_MOVE;
+                            android.view.MotionEvent ev = android.view.MotionEvent.obtain(downTime, t, action, x, y, 0);
+                            ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                            boolean handled = root.dispatchTouchEvent(ev);
+                            if (idx == 0 || idx == steps || idx % 4 == 0) System.out.println("SystemServerProbe: Swipe idx=" + idx + " action=" + action + " y=" + (int) y + " handled=" + handled + " root=" + root.getClass().getSimpleName());
+                            ev.recycle();
+                        } catch (Throwable t) { System.out.println("SystemServerProbe: Swipe step FAIL " + t); }
+                    }
+                }, i * (dur / steps));
+            }
+            Runnable up = new Runnable() {
+                @Override public void run() {
+                    try {
+                        android.view.MotionEvent ev = android.view.MotionEvent.obtain(downTime, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, x, yEnd, 0);
+                        ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                        boolean handled = root.dispatchTouchEvent(ev);
+                        System.out.println("SystemServerProbe: Swipe UP y=" + (int) yEnd + " handled=" + handled);
+                        ev.recycle();
+                    } catch (Throwable t) { System.out.println("SystemServerProbe: Swipe UP FAIL " + t); }
+                }
+            };
+            if (hold) h.postDelayed(up, upDelayMs);
+            else up.run();
+        } catch (Throwable t) { System.out.println("SystemServerProbe: Swipe FAIL " + t); }
+        System.out.flush();
+    }
+    static android.view.View findRootViewByTitle(String needle) {
+        try {
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            java.lang.reflect.Field sf = wmg.getDeclaredField("sDefaultWindowManager"); sf.setAccessible(true);
+            Object inst = sf.get(null);
+            java.lang.reflect.Field vf = wmg.getDeclaredField("mViews"); vf.setAccessible(true);
+            java.lang.reflect.Field rf = wmg.getDeclaredField("mRoots"); rf.setAccessible(true);
+            java.util.List views = (java.util.List) vf.get(inst);
+            java.util.List roots = (java.util.List) rf.get(inst);
+            for (int i = 0; i < views.size(); i++) {
+                try {
+                    java.lang.reflect.Field af = findFieldRecursive(roots.get(i), "mWindowAttributes");
+                    String title = String.valueOf(((android.view.WindowManager.LayoutParams) af.get(roots.get(i))).getTitle());
+                    if (title.contains(needle)) return (android.view.View) views.get(i);
+                } catch (Throwable ig) {}
+            }
+        } catch (Throwable ig) {}
+        return null;
+    }
+    static void tryDirectExpandMain() {
+        try {
+            System.out.println("SystemServerProbe: DirectExpand shadeCtrl=" + shadeObjName(gShadeController));
+            if (gShadeController != null) {
+                java.lang.reflect.Method m = gShadeController.getClass().getMethod("instantExpandShade");
+                m.setAccessible(true);
+                Object r = m.invoke(gShadeController);
+                System.out.println("SystemServerProbe: DirectExpand instantExpandShade -> " + r);
+                try {
+                    java.lang.reflect.Method m2 = gShadeController.getClass().getMethod("expandToQs");
+                    m2.setAccessible(true);
+                    Object r2 = m2.invoke(gShadeController);
+                    System.out.println("SystemServerProbe: DirectExpand expandToQs -> " + r2);
+                } catch (Throwable t2) { System.out.println("SystemServerProbe: DirectExpand expandToQs ERR " + t2); }
+            }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: DirectExpand FAIL " + t); t.printStackTrace(System.out); }
+        System.out.flush();
+    }
+    static void prepareShadeForSwipe() {
+        try {
+            android.view.View root = findRootViewByTitle("NotificationShade");
+            System.out.println("SystemServerProbe: ShadeSwipe root=" + root);
+            if (root == null) return;
+            android.view.View panel = mirrorFindClass(root, "com.android.systemui.shade.NotificationPanelView", 0);
+            root.setVisibility(android.view.View.VISIBLE);
+            root.setAlpha(1f);
+            if (panel != null) { panel.setVisibility(android.view.View.VISIBLE); panel.setAlpha(1f); }
+            root.requestLayout(); root.invalidate();
+            System.out.println("SystemServerProbe: ShadeSwipe prepared rootVis=" + root.getVisibility() + " panelVis=" + (panel == null ? null : panel.getVisibility()));
+            final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("before-expand"); logShadeMethodProbe(); tryExpandShadeMain(); } }, 700L);
+            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("after-cmd-expand"); tryDirectExpandMain(); } }, 1400L);
+            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("after-direct-expand"); } }, 2200L);
+            h.postDelayed(new Runnable() { @Override public void run() { logShadeState("settled"); } }, 3200L);
+        } catch (Throwable t) { System.out.println("SystemServerProbe: ShadeSwipe FAIL " + t); t.printStackTrace(System.out); }
         System.out.flush();
     }
     static int mirrorForceVisible(android.view.View v, int depth) {
@@ -1200,6 +1473,7 @@ public class SystemServerProbe {
                     }
                 }
             }
+            prepareShadeForSwipe();
         } catch (Throwable t) { System.out.println("SystemServerProbe: ForceShade FAIL " + t); t.printStackTrace(System.out); }
         System.out.flush();
     }
@@ -1415,6 +1689,12 @@ public class SystemServerProbe {
                         Object prov = e.getValue();
                         Object st = prov.getClass().getMethod("get").invoke(prov);
                         started.add(st);
+                        try {
+                            String scn = st.getClass().getName();
+                            if (scn.contains("StatusBarStateControllerImpl")) gStateController = st;
+                            if (scn.startsWith("com.android.systemui.shade.ShadeController") && !scn.contains("Scene")) gShadeController = st;
+                            if (scn.contains("CentralSurfacesImpl")) gCentralSurfaces = st;
+                        } catch (Throwable ig) {}
                         try {
                             st.getClass().getMethod("start").invoke(st);
                             System.out.println("SystemServerProbe: SUI-cs STARTED " + key);
