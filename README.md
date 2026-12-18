@@ -180,20 +180,21 @@ with the debug APK installed via `adb install -r`:
   active APEX packages), fake `LogicalDisplay`/`DisplayInfo`, non-fatal
   `Log.wtf`, and pre-creates APEX service classloaders. Real
   `com.android.server.SystemServer.main` now completes
-  `startBootstrapServices`, `startCoreServices`, boot phase 100 and phase 200,
-  and starts services through `PackageManagerService`,
-  `WindowManagerService`, `BluetoothService`, `InputManagerService`,
-  `NetworkManagementService`, `WifiService`, `WifiScanningService`,
-  `WifiP2pService` and `PacProxyService`, reaching
-  `ConnectivityServiceInitializer`. Current blocker:
-  `ConnectivityService.getDnsResolver` NPEs because
-  `ConnectivityFrameworkInitializer.registerServiceWrappers()` cannot be
-  called after `SystemServiceRegistry` class initialization in this sandbox.
-  Known non-fatal issues still present: `DisplayManagerService.displayReady`
-  NPE on the fake `LogicalDisplay`'s missing `DisplayDevice`, and
-  `AccessibilityManagerService` SecurityException from `getActiveSubscriptionInfo`.
-  No `zygote64`, real `system_server` completion, SystemUI/Launcher or first
-  frame yet; the probe still runs via `run-as`/`app_process64`, not `linuxrun`.
+  `startBootstrapServices`, `startCoreServices`, boot phases 100, 200, 480,
+  500, 520, 550, 600 and **1000**, starts every remaining system service
+  through `VirtualizationSystemService`, and `ActivityManagerService.finishBooting()`
+  returns OK (phase 1000, on-hold replay, boot property writes intercepted
+  locally, `UserController.onBootComplete()` and BOOT_COMPLETED broadcasts).
+  Zygote boot notification is bypassed by replacing `Process.ZYGOTE_PROCESS`
+  with `FakeZygoteProcess` (no-op `bootCompleted`); `AdbService$Lifecycle`
+  and `UsbService$Lifecycle` are shadowed no-ops and fake local `usb`/telecom/
+  health/net services are published. Current blocker: `Process.start` still
+  reaches the final `ZygoteProcess.start` and fails with
+  `IOException: Permission denied` on `/dev/socket/zygote`, so app process
+  starts (SystemUI, FallbackHome/settings, bluetooth, phone, GMS) fail.
+  No in-process SystemUI/Launcher, first frame, or real `zygote64` yet; the
+  probe still runs via `run-as`/`app_process64`, not `linuxrun`. See
+  `tools/aosp-eval/PROGRESS.md`.
 - `skernel` bridges: print/klog/print-dec/print-hex, host display device map (130), sleep, uptime,
   read (stdin), exit, whoami, platform-info (real Android host `Build`
   manufacturer/model/device, Android release/build id, display resolution and

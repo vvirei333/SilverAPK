@@ -74,6 +74,40 @@ public class SystemServerProbe {
             System.out.println("SystemServerProbe: refreshSystemPackageManager FAIL " + c);
         }
     }
+    static void replaceZygoteProcess() {
+        try {
+            Object fake = Class.forName("FakeZygoteProcess").getDeclaredConstructor().newInstance();
+            Class<?> pCls = Class.forName("android.os.Process");
+            java.lang.reflect.Field zf = pCls.getDeclaredField("ZYGOTE_PROCESS");
+            zf.setAccessible(true);
+            zf.set(null, fake);
+            System.out.println("SystemServerProbe: replaced Process.ZYGOTE_PROCESS with " + fake.getClass().getName());
+            java.lang.reflect.Field chk = pCls.getDeclaredField("ZYGOTE_PROCESS");
+            chk.setAccessible(true);
+            System.out.println("SystemServerProbe: ZYGOTE_PROCESS now=" + chk.get(null));
+            System.out.flush();
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: replaceZygoteProcess FAIL " + t);
+            try {
+                Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                java.lang.reflect.Field uf = unsafeCls.getDeclaredField("theUnsafe");
+                uf.setAccessible(true);
+                Object unsafe = uf.get(null);
+                Class<?> pCls = Class.forName("android.os.Process");
+                java.lang.reflect.Field zf = pCls.getDeclaredField("ZYGOTE_PROCESS");
+                Object fake = Class.forName("FakeZygoteProcess").getDeclaredConstructor().newInstance();
+                java.lang.reflect.Method baseM = unsafeCls.getMethod("staticFieldBase", java.lang.reflect.Field.class);
+                java.lang.reflect.Method offM = unsafeCls.getMethod("staticFieldOffset", java.lang.reflect.Field.class);
+                java.lang.reflect.Method putM = unsafeCls.getMethod("putObjectVolatile", Object.class, long.class, Object.class);
+                Object base = baseM.invoke(unsafe, zf);
+                long off = (Long) offM.invoke(unsafe, zf);
+                putM.invoke(unsafe, base, off, fake);
+                System.out.println("SystemServerProbe: replaced ZYGOTE_PROCESS via Unsafe with " + fake.getClass().getName());
+            } catch (Throwable t2) {
+                System.out.println("SystemServerProbe: replaceZygoteProcess Unsafe FAIL " + t2);
+            }
+        }
+    }
     static java.lang.reflect.Field findFieldRecursive(Object obj, String name) {
         for (Class<?> c = obj.getClass(); c != null; c = c.getSuperclass()) {
             try { java.lang.reflect.Field f = c.getDeclaredField(name); f.setAccessible(true); return f; } catch (Throwable ignore) {}
@@ -246,6 +280,107 @@ public class SystemServerProbe {
                 }
             }
         }, "AlarmMonitor");
+        t.setDaemon(true);
+        t.start();
+    }
+    static java.lang.reflect.Method findMethodRecursive(Class<?> c, String name, Class<?>... params) {
+        for (; c != null; c = c.getSuperclass()) {
+            try { java.lang.reflect.Method m = c.getDeclaredMethod(name, params); m.setAccessible(true); return m; } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+    static void doBootCompletion(IBinder act) {
+        try {
+            java.lang.reflect.Method m = findMethodRecursive(act.getClass(), "bootAnimationComplete");
+            if (m != null) {
+                System.out.println("SystemServerProbe: calling bootAnimationComplete on " + act.getClass().getName());
+                System.out.flush();
+                m.invoke(act);
+                System.out.println("SystemServerProbe: bootAnimationComplete called OK");
+                System.out.flush();
+            }
+            java.lang.reflect.Method fb = findMethodRecursive(act.getClass(), "finishBooting");
+            if (fb == null) { System.out.println("SystemServerProbe: finishBooting method NOT FOUND on " + act.getClass().getName()); System.out.flush(); return; }
+            System.out.println("SystemServerProbe: calling AMS.finishBooting()");
+            System.out.flush();
+            try {
+                fb.invoke(act);
+                System.out.println("SystemServerProbe: AMS.finishBooting() returned OK");
+                System.out.flush();
+                return;
+            } catch (Throwable fe) {
+                Throwable c = fe.getCause() != null ? fe.getCause() : fe;
+                System.out.println("SystemServerProbe: AMS.finishBooting() FAIL " + c);
+                for (StackTraceElement e : c.getStackTrace()) System.out.println("SystemServerProbe:   fb at " + e);
+            }
+            try {
+                java.lang.reflect.Field ssmF = findFieldRecursive(act, "mSystemServiceManager");
+                Object ssm = ssmF == null ? null : ssmF.get(act);
+                if (ssm != null) {
+                    Class<?> ttsCls = Class.forName("com.android.server.utils.TimingsTraceAndSlog");
+                    Object tts = ttsCls.getConstructor(String.class, long.class).newInstance("ActivityManagerTiming", 64L);
+                    java.lang.reflect.Method sbp = null;
+                    for (java.lang.reflect.Method mm : ssm.getClass().getMethods()) {
+                        if (mm.getName().equals("startBootPhase") && mm.getParameterTypes().length == 2) { sbp = mm; break; }
+                    }
+                    if (sbp != null) {
+                        System.out.println("SystemServerProbe: manually calling SystemServiceManager.startBootPhase(1000) on main thread");
+                        System.out.flush();
+                        sbp.invoke(ssm, tts, 1000);
+                        System.out.println("SystemServerProbe: manual startBootPhase(1000) returned OK");
+                        System.out.flush();
+                    } else {
+                        System.out.println("SystemServerProbe: startBootPhase method NOT FOUND");
+                    }
+                } else {
+                    System.out.println("SystemServerProbe: mSystemServiceManager NOT FOUND");
+                }
+            } catch (Throwable pe) {
+                Throwable pc = pe.getCause() != null ? pe.getCause() : pe;
+                System.out.println("SystemServerProbe: manual phase 1000 FAIL " + pc);
+                for (StackTraceElement e : pc.getStackTrace()) System.out.println("SystemServerProbe:   ph at " + e);
+                Throwable pc2 = pc.getCause(); int plvl = 1;
+                while (pc2 != null && plvl < 5) {
+                    System.out.println("SystemServerProbe:   phcause" + plvl + "=" + pc2);
+                    StackTraceElement[] pst = pc2.getStackTrace();
+                    for (int pi = 0; pi < pst.length && pi < 8; pi++) System.out.println("SystemServerProbe:     phat " + pst[pi]);
+                    pc2 = pc2.getCause(); plvl++;
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: doBootCompletion outer FAIL " + t);
+        }
+        System.out.flush();
+    }
+    static void startBootCompleter() {
+        Thread t = new Thread(() -> {
+            for (int i = 0; i < 600; i++) {
+                try {
+                    Thread.sleep(250L);
+                    Thread mt = android.os.Looper.getMainLooper().getThread();
+                    boolean inLoop = false;
+                    boolean inSysSrv = false;
+                    for (StackTraceElement ste : mt.getStackTrace()) {
+                        String cn = ste.getClassName();
+                        String mn = ste.getMethodName();
+                        if (cn.equals("android.os.Looper") && mn.equals("loop")) inLoop = true;
+                        if (cn.equals("com.android.server.SystemServer") && mn.equals("run")) inSysSrv = true;
+                    }
+                    if (!(inLoop && inSysSrv)) continue;
+                    final IBinder act = gLocal == null ? null : gLocal.get("activity");
+                    if (act == null) continue;
+                    Thread.sleep(500L);
+                    System.out.println("SystemServerProbe: posting doBootCompletion to main thread");
+                    System.out.flush();
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                        @Override public void run() { doBootCompletion(act); }
+                    });
+                    return;
+                } catch (Throwable e) {
+                    if (i % 20 == 0) System.out.println("SystemServerProbe: bootCompleter err " + e);
+                }
+            }
+        }, "BootCompleter");
         t.setDaemon(true);
         t.start();
     }
@@ -696,6 +831,7 @@ public class SystemServerProbe {
             {"phone", "com.android.internal.telephony.ITelephony"},
             {"telephony.registry", "com.android.internal.telephony.ITelephonyRegistry"},
             {"carrier_config", "com.android.internal.telephony.ICarrierConfigLoader"},
+            {"usb", "android.hardware.usb.IUsbManager"},
         };
         for (String[] ft : fakeTelephony) {
             try {
@@ -943,7 +1079,9 @@ public class SystemServerProbe {
             raf.close();
             System.out.println("SystemServerProbe: prepared fake_frp size=" + fakeFrp.length() + " path=" + fakeFrp.getAbsolutePath());
         } catch (Throwable tf) { System.out.println("SystemServerProbe: prepare fake_frp FAIL " + tf); }
+        replaceZygoteProcess();
         startAlarmMonitor();
+        startBootCompleter();
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
         Class<?> ss = Class.forName("com.android.server.SystemServer");
