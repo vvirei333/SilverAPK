@@ -332,9 +332,51 @@ public class SystemServerProbe {
             System.out.flush();
         } catch (Throwable t) { printThrowableChain("SUI-sched", t); }
     }
+    static void logPackageUidDiagnostics() {
+        try {
+            Object pm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
+            System.out.println("SystemServerProbe: PKGD IAppGlobals pm=" + pm + " cls=" + (pm == null ? null : pm.getClass().getName()));
+            if (pm != null) {
+                for (java.lang.reflect.Method mm : pm.getClass().getMethods()) {
+                    if (mm.getName().equals("getPackageUid") || mm.getName().equals("getPackagesForUid") || mm.getName().equals("getPackageUidAsUser")) {
+                        try {
+                            Object r;
+                            String args;
+                            if (mm.getName().equals("getPackagesForUid")) { args = "1000"; r = mm.invoke(pm, 1000); System.out.println("SystemServerProbe: PKGD binder getPackagesForUid(1000)=" + java.util.Arrays.toString((Object[]) r)); args = "10367"; r = mm.invoke(pm, 10367); System.out.println("SystemServerProbe: PKGD binder getPackagesForUid(10367)=" + java.util.Arrays.toString((Object[]) r)); args = "10289"; r = mm.invoke(pm, 10289); System.out.println("SystemServerProbe: PKGD binder getPackagesForUid(10289)=" + java.util.Arrays.toString((Object[]) r)); }
+                            else if (mm.getParameterCount() == 3 && mm.getParameterTypes()[0] == String.class) { args = "systemui flags=0 user=0"; r = mm.invoke(pm, "com.android.systemui", 0L, 0); System.out.println("SystemServerProbe: PKGD binder " + mm.getName() + "(systemui,0,0)=" + r); }
+                            else if (mm.getParameterCount() == 2 && mm.getParameterTypes()[0] == String.class) { args = "systemui user=0"; r = mm.invoke(pm, "com.android.systemui", 0); System.out.println("SystemServerProbe: PKGD binder " + mm.getName() + "(systemui,0)=" + r); }
+                        } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD binder " + mm.getName() + "(" + mm.getParameterCount() + ") ERR " + (tt.getCause() != null ? tt.getCause() : tt)); }
+                    }
+                }
+            }
+            try {
+                IBinder pb = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "package");
+                System.out.println("SystemServerProbe: PKGD raw package binder=" + pb + " cls=" + (pb == null ? null : pb.getClass().getName()));
+                if (pb != null) {
+                    Class<?> iFace = Class.forName("android.content.pm.IPackageManager");
+                    Class<?> stub = Class.forName("android.content.pm.IPackageManager$Stub");
+                    Object ipm = stub.getMethod("asInterface", IBinder.class).invoke(null, pb);
+                    try { Object r = iFace.getMethod("getPackagesForUid", int.class).invoke(ipm, 1000); System.out.println("SystemServerProbe: PKGD raw IPM.getPackagesForUid(1000)=" + java.util.Arrays.toString((Object[]) r)); } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD raw IPM.getPackagesForUid ERR " + (tt.getCause()!=null?tt.getCause():tt)); }
+                    try { Object r = iFace.getMethod("getPackageUid", String.class, long.class, int.class).invoke(ipm, "com.android.systemui", 0L, 0); System.out.println("SystemServerProbe: PKGD raw IPM.getPackageUid(systemui,0,0)=" + r); } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD raw IPM.getPackageUid ERR " + (tt.getCause()!=null?tt.getCause():tt)); }
+                }
+            } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD raw package ERR " + tt); }
+            try {
+                Class<?> ls = Class.forName("com.android.server.LocalServices");
+                Class<?> pmiCls = Class.forName("android.content.pm.PackageManagerInternal");
+                Object pmi = ls.getMethod("getService", Class.class).invoke(null, pmiCls);
+                System.out.println("SystemServerProbe: PKGD local PackageManagerInternal=" + pmi + " cls=" + (pmi == null ? null : pmi.getClass().getName()));
+                if (pmi != null) {
+                    try { Object r = pmiCls.getMethod("getPackagesForUid", int.class).invoke(pmi, 1000); System.out.println("SystemServerProbe: PKGD local PMI.getPackagesForUid(1000)=" + java.util.Arrays.toString((Object[]) r)); } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD local PMI.getPackagesForUid ERR " + (tt.getCause()!=null?tt.getCause():tt)); }
+                    try { Object r = pmiCls.getMethod("getPackageUid", String.class, long.class, int.class).invoke(pmi, "com.android.systemui", 0L, 0); System.out.println("SystemServerProbe: PKGD local PMI.getPackageUid(systemui,0,0)=" + r); } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD local PMI.getPackageUid ERR " + (tt.getCause()!=null?tt.getCause():tt)); }
+                }
+            } catch (Throwable tt) { System.out.println("SystemServerProbe: PKGD local PMI ERR " + tt); }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: PKGD diagnostics FAIL " + t); }
+        System.out.flush();
+    }
     static void startSystemUiInProcess() throws Exception {
         System.out.println("SystemServerProbe: SystemUI start begin");
         System.out.flush();
+        logPackageUidDiagnostics();
         clearStaticField("android.hardware.display.DisplayManagerGlobal", "sInstance");
         try {
             Object dmsDbg = gDms;
@@ -1088,6 +1130,47 @@ public class SystemServerProbe {
             return realBinder;
         }
     }
+    static IBinder wrapMediaSessionService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.media.session.MediaSessionManager").getClassLoader();
+            Class<?> iface = Class.forName("android.media.session.ISessionManager", true, cl);
+            Class<?> stub = Class.forName("android.media.session.ISessionManager$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+                String name = m.getName();
+                if (name.equals("asBinder")) return holder[0];
+                try {
+                    return m.invoke(real, a);
+                } catch (java.lang.reflect.InvocationTargetException ite) {
+                    Throwable c = ite.getCause();
+                    String msg = c == null ? "" : String.valueOf(c.getMessage());
+                    if ((c instanceof IllegalArgumentException || c instanceof SecurityException) &&
+                        (msg.contains("packageName does not belong") || msg.contains("com.android.systemui") || msg.contains("does not match caller") || msg.contains("calling uid"))) {
+                        Class<?> rt = m.getReturnType();
+                        if (rt == void.class) return null;
+                        if (rt == boolean.class) return Boolean.FALSE;
+                        if (rt == int.class) return Integer.valueOf(0);
+                        if (rt == long.class) return Long.valueOf(0L);
+                        if (java.util.List.class.isAssignableFrom(rt)) return new java.util.ArrayList<>();
+                        if (java.util.Map.class.isAssignableFrom(rt)) return new java.util.HashMap<>();
+                        return null;
+                    }
+                    throw c;
+                }
+            });
+            IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
+            holder[0] = wrapper;
+            System.out.println("SystemServerProbe: wrapped media_session service");
+            System.out.flush();
+            return wrapper;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: wrap media_session FAIL " + t);
+            t.printStackTrace(System.out);
+            return realBinder;
+        }
+    }
     static IBinder wrapMediaProjectionService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.media.projection.MediaProjectionManager").getClassLoader();
@@ -1307,6 +1390,7 @@ public class SystemServerProbe {
                 if (key.equals("media_projection")) b = wrapMediaProjectionService(b);
                 if (key.equals("accessibility")) b = wrapAccessibilityService(b);
                 if (key.equals("notification")) b = wrapNotificationService(b);
+                if (key.equals("media_session")) b = wrapMediaSessionService(b);
                 if (key.equals("package")) {
                     clearStaticField("android.app.ActivityThread", "sPackageManager");
                     patchCeDataInodes(realB);
