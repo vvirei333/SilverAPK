@@ -2,36 +2,57 @@
 
 Date: 2026-12-18
 Device: Realme ossi `2c0f09d9` only (never HA2C7R5Q / a7c48a2).
-Mode: manual app-sandbox probe via `adb -s 2c0f09d9 shell run-as dev.silver.shell sh files/run_probe.sh 60`, using `/system/bin/app_process64`, uid 10367, SELinux `u:r:runas_app`. Normal APK launch is not wired to this probe yet.
+Mode: manual app-sandbox probe via `adb -s 2c0f09d9 shell run-as dev.silver.shell sh files/run_probe.sh 75`, using `/system/bin/app_process64`, uid 10367, SELinux `u:r:runas_app`. Normal APK launch is not wired to this probe yet.
 
 ## Reached
 - SystemServer phases 100, 200, 480, 500, 520, 550, 600 and **1000**.
-- All core services through `VirtualizationSystemService` start; phase-1000 `onBootPhase` completes for every remaining service (manual fallback or real `finishBooting`).
-- `ActivityManagerService.finishBooting()` now **returns OK**: `bootAnimationComplete()`, `ZygoteProcess.bootCompleted()` (faked no-op), `VMRuntime.bootCompleted()`, storage checkpoint commit, `startBootPhase(1000)`, on-hold process replay, `sys.boot_completed`/`dev.bootcomplete` property writes (intercepted by the probe's `SystemProperties.native_set` no-op, real device props untouched), `UserController.onBootComplete()`/`scheduleStartProfiles()` and BOOT_COMPLETED broadcasts are all executed.
+- All core services through `VirtualizationSystemService` start; phase-1000 `onBootPhase` completes for every remaining service.
+- `ActivityManagerService.finishBooting()` **returns OK**: `bootAnimationComplete()`, fake `ZygoteProcess.bootCompleted()`, `VMRuntime.bootCompleted()`, storage checkpoint, `startBootPhase(1000)`, on-hold process replay, boot property writes (intercepted, real device props untouched), and BOOT_COMPLETED broadcasts.
+- Real SystemUI APK loaded in-process with a `SuiClassLoader` (SystemUI dex + `lineageos.*` + patched `HandlerExecutor`):
+  - `SUI-cs done started=179 remaining=0 passes=3`, `SystemUI startup complete`.
+  - Core startables STARTED: `CentralSurfaces`, `ShadeController`, `ShadeStartable`, `StatusBarStartable`, `KeyguardViewConfigurator`, `SceneContainerStartable`, `WMShell`, `SystemActions`, `CommandQueueInitializer`, etc.
+- **First frame reached for in-process SystemUI**: local WMS has 5 windows (`StatusBar`, `NotificationShade`, `ScreenDecorOverlay`, `ScreenDecorOverlayBottom`, `ShellDropTarget`); `StatusBar` is VISIBLE, `mHasSurface=true`, `SurfaceControl.isValid()=true`, `ViewRootImpl.mFirstFramePresentedTimeNs` set, BLAST buffers allocated in SurfaceFlinger (`VRI[StatusBar]#0`, 1240x84), and SurfaceFlinger layer tree contains our process's own layers under `Display 0 name="Built-in Screen"` (pid=10367, uid=10367), including `WindowToken{... type=2000}` -> `StatusBar` and `type=2040` -> `NotificationShade`. `NotificationShade`/`ScreenDecor*` are currently hidden/INVISIBLE after initial layout (shade closed / keyguard hidden).
 - Probe stays alive through the timeout run (`rc=137`, no fatal main-loop exception).
 
 ## Closed blockers
-- `AdbService$Lifecycle` and `UsbService$Lifecycle` failures: shadow no-op Lifecycles in probe dex; fake local `usb` (`IUsbManager`) service published so `UsbManager.registerDisplayPortEvents` no longer hits `MANAGE_USB`.
-- LockSettings SyntheticPassword keystore migration: pre-seed `files/system_databases/locksettings.db` rows `migrated_all_users_to_sp_and_bound_keys=true`, `migrated_weaver_disabled_on_unsecured_users=true`.
+- `AdbService$Lifecycle` / `UsbService$Lifecycle` failures: shadow no-op Lifecycles; fake local `usb` service.
+- LockSettings SyntheticPassword keystore migration: pre-seed `files/system_databases/locksettings.db` rows.
 - BatteryService shutdown: fake HealthInfo `batteryCapacityLevel=5`.
-- PackageManager `inode == 0 or app uninstalled with keep-data`: patch all `PackageSetting.mUserStates[*].mCeDataInode=1` when `package` service is published in local ServiceManager proxy (425 packages).
-- AlarmManagerService NPE on null `PendingIntent`: AlarmMonitor removes listener-only alarms with `operation=null` from `mAlarmStore.mAlarms` (TIME_TICK, AutomaticOnOffKeepaliveTracker, WriteBufferAlarm).
-- Test `app_process64` abort: dex files loaded by app_process64 under app UID must be mode 444; run_probe.sh chmods own dex files 444.
-- `ServiceManager.addService` from app UID: rejected by framework with `SecurityException: App UIDs cannot add services.` (not SELinux). Real servicemanager bridge is closed; local services exist only in-process.
-- `finishBooting()` failed at `ZygoteProcess.bootCompleted()` (`RuntimeException: Failed to inform zygote of boot_completed`). Fixed by replacing static `Process.ZYGOTE_PROCESS` via reflection with `FakeZygoteProcess` (subclass overriding `bootCompleted()` no-op; constructor still initializes the real base class fields). `finishBooting()` proceeds through phase 1000 and returns OK. Fallback manual `startBootPhase(1000)` remains if a future failure occurs.
-- `GpuService.onBootPhase(1000)` needs a Looper; `BootCompleter` posts `doBootCompletion` to the main thread after `SystemServer.run` enters `Looper.loop()`.
+- PackageManager `inode == 0`: patch `PackageSetting.mUserStates[*].mCeDataInode=1` on local `package` service publish.
+- AlarmManagerService NPE on null `PendingIntent`: AlarmMonitor removes listener-only alarms with `operation=null`.
+- DEX files loaded by `app_process64` under app UID must be mode `444`; `run_probe.sh` chmods probe/patch dex files.
+- `ServiceManager.addService` from app UID is rejected; local ServiceManager proxy returns app-local wrappers.
+- `finishBooting()` zygote hook: `FakeZygoteProcess` via reflection; `GpuService` Looper handled by BootCompleter.
+- SystemUI permission / package UID mismatches while running with virtual calling uid 1000 and package uid 10289:
+  - `appops` (`checkPackage -> 0`), `package` (`getPackagesForUid(1000)` includes `com.android.systemui`, `getPackageUid -> 1000`), permissive `activity` `check*Permission`, `getContentProvider` package fallback for SystemUI.
+  - `media_projection` (`getActiveProjectionInfo -> null`, `hasProjectionPermission -> true`, `addCallback -> null`).
+  - `notification` wrapper (`shouldHideSilentStatusIcons`/`getPrivateNotificationsAllowed -> false`, returns defaults on SystemUI `SecurityException`) so `NotificationListener` does not crash main.
+  - `accessibility` wrapper swallows `setPictureInPictureActionReplacingConnection` (and `MODIFY_ACCESSIBILITY_DATA` denials), resets `AccessibilityManager.sInstance`; prevents `wmshell.main` crash during `PipInputConsumer`.
+- `DisplayManagerService$LocalService.getDisplayIdToMirror` NPE during layout: fake `LogicalDisplay` re-injected with restored `mInfo`/`mBaseDisplayInfo`/`mOverrideDisplayInfo`, `mPrimaryDisplayDevice`, and `mPrimaryDisplayDeviceInfo` from pristine copies.
+- Dagger `DoubleCheck` reentrant scoped providers: patched in separate `doublecheck_patch.dex` (parent of `SuiClassLoader`), tolerates reentrant scoped providers (e.g. `BiometricSettingsRepositoryImpl`).
+- `lineageos.app.LineageGlobalActions` loader split: `SuiClassLoader` defines `lineageos.*` in SystemUI's loader, fixing `IllegalAccessError` / `GlobalActionsComponent`.
+- Fonts: `SystemFonts.getSystemPreinstalledFontConfigFromLegacyXml()` + `buildSystemFallback` + `buildSystemTypefaces` + `Typeface.setSystemFontMap` (292 entries).
+- **WMShell `StageCoordinator` reentrancy crash during layout** (`mStatusBarHider` null because `SplitScreenController.onInit` -> `createRootTask` ran WMS layout synchronously in-process and `HandlerExecutor.execute` ran `TaskOrganizer` callbacks inline before `onInit` finished): added `sui_patch.dex` overriding `com.android.wm.shell.common.HandlerExecutor` to always `Handler.post()` `android.window.TaskOrganizer*` runnables. WindowManager layout WTF gone; windows complete layout and draw.
 
-## Current blocker
-- `Process.start` -> `ZygoteProcess.start` (final) -> `LocalSocket.connect("/dev/socket/zygote")` -> `IOException: Permission denied`. BOOT_COMPLETED broadcasts are queued, but app process starts (SystemUI, FallbackHome/settings, bluetooth, phone, GMS, etc.) still fail and get force-stopped; real zygote is unreachable from app UID (`runas_app` has no DAC access to `/dev/socket/zygote`).
-- SystemUI/FallbackHome/first frame not implemented yet; normal APK launch still only Silver userland and is not integrated with the probe.
-- Non-fatal warnings remain: `Typeface is not fully initialized`, `KeyCharacterMap device -1` (`InputManagerService`/`AppLaunchShortcutManager` thread exception), Ethernet `NetlinkMonitor must be running`, `lmkd`/`lowmemorykiller` connect denied, UWB/thread_network missing services, NetworkStats UID stats WTF, Bluetooth binding-died WTF.
+## Current blockers
+- Local WMS display layer is an extra/offscreen `Display 0 name="Built-in Screen"` layer owned by uid 10367; physical SurfaceFlinger output still composites the real system_server/UI display. In-process SystemUI first frame is presented into the local WMS/SF layers but not physically visible over the host UI yet. Attaching to the physical display will need a permitted path (e.g. host-provided surface/display token or overlay) since uid 10367 cannot use privileged SF display APIs.
+- `wmshell.main` dies later on `NullPointerException: mNativeObject of Surface(name=<released>) ...` in `StageCoordinator` sync transaction callback (released task leash); non-fatal to main UI thread but kills WMShell handler thread.
+- `SysUiBg` dies on `MediaSessionService.enforcePackageName` (`com.android.systemui` uid 1000 vs package uid 10289); non-fatal but should be wrapped.
+- `AxPlatformServiceImpl` fails `TETHER_PRIVILEGED`/`WRITE_SETTINGS`; `PowerUI` NPE (`hashCode` on null) remains.
+- `android.display` thread dies at `KeyCharacterMap.load(-1)` (`AppLaunchShortcutManager`), affecting input; `EthernetServiceThread` `NetlinkMonitor must be running`.
+- `Process.start` -> real zygote socket still `IOException: Permission denied`, so separate app processes (launcher, settings, bluetooth, phone, etc.) still fail and are force-stopped.
+- Normal APK launch (`NativeRuntime.kt`/`linuxrun`) still only runs Silver userland and is not integrated with the probe/SystemUI stack.
 
 ## Next plan
-- Run SystemUI in-process against local ServiceManager proxy: separate Looper/classloader, load SystemUI APK, create ContextImpl/Resources from local PMS, start `SystemUIApplication`/`SystemUIService`, stub ActivityThread static calls/permission checks as needed.
-- Decide Process.start handling: either a local fake zygote socket server implementing the zygote argument protocol (returns fake pid so starts do not throw) or another bypass for ProcessList; avoid serializing Parcelables over socket RPC.
-- Verify WMS/SF window creation and first frame.
-- Integrate probe launch/classpath/native lib setup into `NativeRuntime.kt`/`linuxrun` and test normal APK launch on the Realme; verify stay-awake `15` and restricted networking `1`.
+- Integrate probe launch/classpath/patched dex files/native `libsilver_aosp_stubs.so` and `sui_patch.dex` deployment into `NativeRuntime.kt`/`linuxrun`; test normal APK launch on the Realme; verify stay-awake `15` and `restricted_networking_mode=1`.
+- Decide how to surface local WMS output on the physical display / host surface (or replace host UI path) within app UID limits.
+- Fix remaining non-fatal thread crashes (`wmshell.main` released leash, `SysUiBg` media session package mismatch, `android.display` KCM, `PowerUI`, `AxPlatformServiceImpl`).
+- Continue zygote/process-start strategy (fake zygote socket/protocol or bypass) if other app processes are needed for full crDroid UI.
 
 ## Build note
-- Probe sources: `SystemServerProbe.java`, `FakeZygoteProcess.java`, `shadow/src/...`, `shadow/stub/...`.
-- Compile stubs (`shadow/stubout`) and shadow classes (`shadow/classes`), javac probe with `--classpath android.jar:shadow/stubout`, then D8 probe classes + `FakeZygoteProcess.class` + shadow Lifecycle classes with `--lib android.jar --lib shadow/stubout` (stub `android.os.ZygoteProcess` must be on `--lib`, not in output dex).
+- Probe sources: `SystemServerProbe.java`, `FakeZygoteProcess.java`, `VirtualUid.java`, `IBinderWrapper.java`, `SuiClassLoader.java`, `shadow/src/...`, `shadow/stub/...`.
+- Compile stubs (`shadow/stubout`) and shadow classes (`shadow/classes`), javac probe with `--classpath android.jar:shadow/stubout`, then D8 probe classes + `FakeZygoteProcess.class` + `VirtualUid.class` + `IBinderWrapper.class` + `SuiClassLoader.class` + shadow Lifecycle classes with `--lib android.jar --lib shadow/stubout` (stub `android.os.ZygoteProcess` must be on `--lib`, not in output dex).
+- Native hooks: `silver_aosp_stubs.c` -> `libsilver_aosp_stubs.so` (NDK clang; deploy to app `files/` and `app/src/main/jniLibs/arm64-v8a/`); devices use `PROBE_STUB_LIB=$PWD/libsilver_aosp_stubs.so`.
+- Patch dexes:
+  - `doublecheck_patch.dex` from `patch/src/dagger/internal/DoubleCheck.java` (loaded as parent of `SuiClassLoader`).
+  - `sui_patch.dex` from `sui_patch_src/com/android/wm/shell/common/HandlerExecutor.java` + stub `ShellExecutor.java` at compile time; only `HandlerExecutor.class` is dexed and placed first in `SuiClassLoader` dexPath; `SuiClassLoader.loadClass` special-cases `lineageos.*` and `com.android.wm.shell.common.HandlerExecutor`.

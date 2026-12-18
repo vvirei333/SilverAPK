@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 extern int __system_property_get(const char *, char *);
 static void install_native_input_stubs(JNIEnv *env);
 
@@ -272,9 +273,21 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
     }
 }
 
+static __thread jint gVirtualCallingUid = 1000;
+
+JNIEXPORT void JNICALL Java_VirtualUid_setUid(JNIEnv *env, jclass clazz, jint uid) {
+    (void)env; (void)clazz;
+    gVirtualCallingUid = uid;
+}
+
 static jint hook_binder_getCallingUid(JNIEnv *env, jclass clazz) {
     (void)env; (void)clazz;
-    return 1000;
+    return gVirtualCallingUid;
+}
+
+static jint hook_linux_getpid(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return (jint)(getpid() + 1);
 }
 
 JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeInstallBinderHooks(
@@ -296,9 +309,11 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
             {"nativeGetuid", "()I", (void *)hook_binder_getCallingUid},
             {"nativeGeteuid", "()I", (void *)hook_binder_getCallingUid},
         };
-        if ((*env)->RegisterNatives(env, linuxCls, lm, 2) != 0) {
-            jclass re = (*env)->FindClass(env, "java/lang/RuntimeException");
-            if (re != NULL) (*env)->ThrowNew(env, re, "RegisterNatives Linux.getuid/geteuid hooks failed");
+        jint lrc = (*env)->RegisterNatives(env, linuxCls, lm, 2);
+        fprintf(stderr, "SYSHOOK: Linux getuid/euid hooks rc=%d\n", lrc);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
         }
     }
     typedef int (*reg_fn_t)(JNIEnv *);
@@ -338,7 +353,7 @@ JNIEXPORT void JNICALL Java_silver_stub_ActivityTaskManagerInternalStub_nativeIn
     } else {
         fprintf(stderr, "SYSHOOK: TunnelModeEnabledListener class NOT FOUND\n");
     }
-    fprintf(stderr, "SYSHOOK: Binder.getCallingUid / Linux.getuid -> 1000\n");
+    fprintf(stderr, "SYSHOOK: Binder.getCallingUid / Linux.getuid -> thread-local uid (default 1000)\n");
     fflush(stderr);
 }
 
