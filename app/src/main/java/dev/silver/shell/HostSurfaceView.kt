@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -79,6 +80,8 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var mirrorDirty = false
     private var guestDirty = false
     private var touchDirty = false
+    private var hostStatusSeq = 0
+    private var lastHostStatusMs = 0L
     private var lastTouchX = -1f
     private var lastTouchY = -1f
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -155,6 +158,10 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 if (canvas != null) runCatching { holder.unlockCanvasAndPost(canvas) }
             }
             val now = System.currentTimeMillis()
+            if (now - lastHostStatusMs >= 1000L) {
+                lastHostStatusMs = now
+                runCatching { writeHostStatus(now) }
+            }
             if (now - lastStatusWrite >= 500L) {
                 lastStatusWrite = now
                 synchronized(lock) {
@@ -339,6 +346,98 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             File(sfs, "host-ack.txt").appendText(
                 "${System.currentTimeMillis()} op=$op result=$result msg=$message\n",
             )
+        }
+    }
+
+    private fun writeHostStatus(nowMs: Long) {
+        val buf = shared ?: return
+        val ctx = context.applicationContext
+        var level = -1
+        var status = 0
+        var plugged = 0
+        var temp = 0
+        var voltage = 0
+        runCatching {
+            val b = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (b != null) {
+                level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+                status = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, 0)
+                plugged = b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0)
+                temp = b.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0)
+                voltage = b.getIntExtra(android.os.BatteryManager.EXTRA_VOLTAGE, 0)
+            }
+        }
+        var wifi = 0
+        var mobile = 0
+        var wifiLevel = 0
+        var airplane = 0
+        runCatching {
+            val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            if (caps != null) {
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) wifi = 1
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) mobile = 1
+                val sig = caps.signalStrength
+                if (wifi == 1) {
+                    wifiLevel = when {
+                        sig >= -55 -> 4
+                        sig >= -65 -> 3
+                        sig >= -75 -> 2
+                        sig >= -85 -> 1
+                        sig == 0 -> 3
+                        else -> 0
+                    }
+                } else if (mobile == 1) {
+                    wifiLevel = when {
+                        sig >= -70 -> 4
+                        sig >= -85 -> 3
+                        sig >= -95 -> 2
+                        sig >= -105 -> 1
+                        else -> 0
+                    }
+                }
+            }
+            airplane = runCatching {
+                android.provider.Settings.Global.getInt(ctx.contentResolver, android.provider.Settings.Global.AIRPLANE_MODE_ON, 0)
+            }.getOrDefault(0)
+        }
+        if (wifi == 1 && wifiLevel <= 0) wifiLevel = 3
+        val am = ctx.getSystemService(android.media.AudioManager::class.java)
+        val ringer = am?.ringerMode ?: -1
+        val musicVol = am?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+        val musicMax = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+        val ringVol = am?.getStreamVolume(android.media.AudioManager.STREAM_RING) ?: 0
+        val ringMax = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_RING) ?: 0
+        val tzId = java.util.TimeZone.getDefault().id
+        val tzOff = java.util.TimeZone.getDefault().getOffset(nowMs) / 60000
+        synchronized(lock) {
+            hostStatusSeq += 2
+            buf.putInt(HOST_STATUS_SEQ_OFF, hostStatusSeq - 1)
+            buf.putLong(HOST_STATUS_EPOCH_OFF, nowMs)
+            buf.putInt(HOST_STATUS_TZOFF_OFF, tzOff)
+            buf.putInt(HOST_STATUS_BATT_LEVEL_OFF, level)
+            buf.putInt(HOST_STATUS_BATT_STATUS_OFF, status)
+            buf.putInt(HOST_STATUS_BATT_PLUGGED_OFF, plugged)
+            buf.putInt(HOST_STATUS_BATT_TEMP_OFF, temp)
+            buf.putInt(HOST_STATUS_BATT_VOLT_OFF, voltage)
+            buf.putInt(HOST_STATUS_WIFI_OFF, wifi)
+            buf.putInt(HOST_STATUS_WIFI_LEVEL_OFF, wifiLevel)
+            buf.putInt(HOST_STATUS_MOBILE_OFF, mobile)
+            buf.putInt(HOST_STATUS_AIRPLANE_OFF, airplane)
+            buf.putInt(HOST_STATUS_RINGER_OFF, ringer)
+            buf.putInt(HOST_STATUS_MUSIC_VOL_OFF, musicVol)
+            buf.putInt(HOST_STATUS_MUSIC_MAX_OFF, musicMax)
+            buf.putInt(HOST_STATUS_RING_VOL_OFF, ringVol)
+            buf.putInt(HOST_STATUS_RING_MAX_OFF, ringMax)
+            val tzBytes = tzId.toByteArray(Charsets.UTF_8)
+            var i = 0
+            while (i < 63) {
+                buf.put(HOST_STATUS_TZNAME_OFF + i, if (i < tzBytes.size) tzBytes[i] else 0)
+                i++
+            }
+            buf.putInt(HOST_STATUS_MAGIC_OFF, HOST_STATUS_MAGIC)
+            buf.putInt(HOST_STATUS_VER_OFF, HOST_STATUS_VERSION)
+            buf.putInt(HOST_STATUS_SEQ_OFF, hostStatusSeq)
         }
     }
 
@@ -579,5 +678,28 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         const val AUDIO_DATA = 0xA0010
         const val AUDIO_CAP = 32768
         const val AUDIO_RATE = 44100
+        const val HOST_STATUS_OFF = 0xC0000
+        const val HOST_STATUS_MAGIC = 0x48535431
+        const val HOST_STATUS_VERSION = 1
+        const val HOST_STATUS_MAGIC_OFF = HOST_STATUS_OFF + 0x00
+        const val HOST_STATUS_VER_OFF = HOST_STATUS_OFF + 0x04
+        const val HOST_STATUS_SEQ_OFF = HOST_STATUS_OFF + 0x08
+        const val HOST_STATUS_EPOCH_OFF = HOST_STATUS_OFF + 0x10
+        const val HOST_STATUS_TZOFF_OFF = HOST_STATUS_OFF + 0x18
+        const val HOST_STATUS_BATT_LEVEL_OFF = HOST_STATUS_OFF + 0x1C
+        const val HOST_STATUS_BATT_STATUS_OFF = HOST_STATUS_OFF + 0x20
+        const val HOST_STATUS_BATT_PLUGGED_OFF = HOST_STATUS_OFF + 0x24
+        const val HOST_STATUS_BATT_TEMP_OFF = HOST_STATUS_OFF + 0x28
+        const val HOST_STATUS_BATT_VOLT_OFF = HOST_STATUS_OFF + 0x2C
+        const val HOST_STATUS_WIFI_OFF = HOST_STATUS_OFF + 0x30
+        const val HOST_STATUS_WIFI_LEVEL_OFF = HOST_STATUS_OFF + 0x34
+        const val HOST_STATUS_MOBILE_OFF = HOST_STATUS_OFF + 0x38
+        const val HOST_STATUS_AIRPLANE_OFF = HOST_STATUS_OFF + 0x3C
+        const val HOST_STATUS_RINGER_OFF = HOST_STATUS_OFF + 0x40
+        const val HOST_STATUS_MUSIC_VOL_OFF = HOST_STATUS_OFF + 0x44
+        const val HOST_STATUS_MUSIC_MAX_OFF = HOST_STATUS_OFF + 0x48
+        const val HOST_STATUS_RING_VOL_OFF = HOST_STATUS_OFF + 0x4C
+        const val HOST_STATUS_RING_MAX_OFF = HOST_STATUS_OFF + 0x50
+        const val HOST_STATUS_TZNAME_OFF = HOST_STATUS_OFF + 0x80
     }
 }

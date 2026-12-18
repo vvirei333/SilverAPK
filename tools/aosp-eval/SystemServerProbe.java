@@ -676,6 +676,22 @@ public class SystemServerProbe {
     static long gInputDownTime;
     static int gInputLastX, gInputLastY;
     static int gInputLastType = -1;
+    static volatile int gHostBattLevel = 80;
+    static volatile int gHostBattStatus = 2;
+    static volatile int gHostBattPlugged = 1;
+    static volatile int gHostBattTemp = 300;
+    static volatile int gHostBattVolt = 4200;
+    static volatile int gHostWifi = 0, gHostWifiLevel = 0, gHostMobile = 0, gHostAirplane = 0;
+    static volatile int gHostRinger = 2, gHostMusicVol = 0, gHostMusicMax = 15, gHostRingVol = 0, gHostRingMax = 7;
+    static volatile long gHostEpoch = 0L;
+    static volatile String gHostTz = "";
+    static volatile int gHostStatusSeq = -1;
+    static boolean gDemoEntered;
+    static long gLastHostStatusLog;
+    static boolean gHostStatusScheduled;
+    static Object gHealthCb;
+    static Class<?> gHealthInfoCls;
+    static java.lang.reflect.Method gHealthCbOn;
     static boolean gInputScheduled;
 
     static boolean initMirrorBuffer() {
@@ -1487,6 +1503,117 @@ public class SystemServerProbe {
         } catch (Throwable t) { System.out.println("SystemServerProbe: ForceShade FAIL " + t); t.printStackTrace(System.out); }
         System.out.flush();
     }
+    static Object gDemoModeController;
+    static Object getDemoModeController() {
+        if (gDemoModeController != null) return gDemoModeController;
+        try {
+            if (gSuiApp == null) return null;
+            Object comp = null;
+            try { comp = gSuiApp.getClass().getField("mSysUIComponent").get(gSuiApp); } catch (Throwable t) {}
+            if (comp == null) return null;
+            Object obj = comp;
+            for (Class<?> cc = obj.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) {
+                for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                    if (f.getName().contains("provideDemoModeController")) {
+                        f.setAccessible(true);
+                        Object prov = f.get(obj);
+                        if (prov != null) {
+                            try { Object dc = prov.getClass().getMethod("get").invoke(prov); if (dc != null) { gDemoModeController = dc; return dc; } } catch (Throwable ig) {}
+                        }
+                    }
+                }
+            }
+            for (java.lang.reflect.Method m : obj.getClass().getMethods()) {
+                if (m.getParameterCount() == 0 && m.getName().toLowerCase().contains("demomode")) {
+                    try { Object dc = m.invoke(obj); if (dc != null) { gDemoModeController = dc; return dc; } } catch (Throwable ig) {}
+                }
+            }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: HostStatus demo controller FAIL " + t); }
+        return null;
+    }
+    static void dispatchDemoCommand(Object dc, String cmd, String[][] extras) throws Exception {
+        android.os.Bundle b = new android.os.Bundle();
+        b.putString("command", cmd);
+        for (String[] kv : extras) b.putString(kv[0], kv[1]);
+        java.lang.reflect.Method m = dc.getClass().getMethod("dispatchDemoCommand", android.os.Bundle.class, String.class);
+        m.setAccessible(true);
+        m.invoke(dc, b, cmd);
+    }
+    static void sendHostDemoMode(String reason) {
+        try {
+            Object dc = getDemoModeController();
+            if (dc == null) { System.out.println("SystemServerProbe: HostStatus demo controller unavailable"); return; }
+            if (!gDemoEntered) { dispatchDemoCommand(dc, "enter", new String[][]{}); gDemoEntered = true; }
+            java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("HHmm", java.util.Locale.US);
+            if (gHostEpoch > 0) fmt.setTimeZone(java.util.TimeZone.getTimeZone(gHostTz.isEmpty() ? java.util.TimeZone.getDefault().getID() : gHostTz));
+            String hhmm = gHostEpoch > 0 ? fmt.format(new java.util.Date(gHostEpoch)) : "";
+            if (!hhmm.isEmpty()) dispatchDemoCommand(dc, "clock", new String[][]{{"hhmm", hhmm}, {"ss", "00"}});
+            dispatchDemoCommand(dc, "battery", new String[][]{{"level", String.valueOf(gHostBattLevel)}, {"plugged", gHostBattPlugged != 0 ? "true" : "false"}, {"charging", gHostBattStatus == 2 ? "true" : "false"}, {"powersave", "false"}});
+            dispatchDemoCommand(dc, "network", new String[][]{{"wifi", gHostWifi == 1 ? "true" : "false"}, {"level", String.valueOf(gHostWifiLevel)}, {"mobile", gHostMobile == 1 ? "true" : "false"}, {"datatype", gHostMobile == 1 ? "LTE" : ""}, {"airplane", gHostAirplane == 1 ? "true" : "false"}, {"nosim", gHostMobile != 1 ? "true" : "false"}, {"sims", "1"}, {"mobile_roaming", "false"}});
+            dispatchDemoCommand(dc, "volume", new String[][]{{"muted", gHostRinger == 0 ? "true" : "false"}, {"vibrate", gHostRinger == 1 ? "true" : "false"}, {"ring", gHostRinger == 2 ? "true" : "false"}, {"speaker", gHostMusicVol > 0 ? "true" : "false"}, {"bluetooth", "false"}, {"zen", "false"}});
+            System.out.println("SystemServerProbe: HostStatus demo(" + reason + ") batt=" + gHostBattLevel + "/" + gHostBattStatus + " wifi=" + gHostWifi + " lvl=" + gHostWifiLevel + " mobile=" + gHostMobile + " ringer=" + gHostRinger + " music=" + gHostMusicVol + "/" + gHostMusicMax + " clock=" + hhmm + " tz=" + gHostTz);
+            System.out.flush();
+        } catch (Throwable t) { System.out.println("SystemServerProbe: HostStatus demo FAIL " + t); t.printStackTrace(System.out); }
+    }
+    static void processHostStatus() {
+        if (!initMirrorBuffer()) return;
+        try {
+            if (gMirrorBuf.getInt(0xC0000) != 0x48535431 || gMirrorBuf.getInt(0xC0004) != 1) return;
+            int s1 = gMirrorBuf.getInt(0xC0008);
+            if ((s1 & 1) != 0 || s1 == gHostStatusSeq) return;
+            long epoch = gMirrorBuf.getLong(0xC0010);
+            int tzoff = gMirrorBuf.getInt(0xC0018);
+            int level = gMirrorBuf.getInt(0xC001C);
+            int status = gMirrorBuf.getInt(0xC0020);
+            int plugged = gMirrorBuf.getInt(0xC0024);
+            int temp = gMirrorBuf.getInt(0xC0028);
+            int volt = gMirrorBuf.getInt(0xC002C);
+            int wifi = gMirrorBuf.getInt(0xC0030);
+            int wifiLevel = gMirrorBuf.getInt(0xC0034);
+            int mobile = gMirrorBuf.getInt(0xC0038);
+            int airplane = gMirrorBuf.getInt(0xC003C);
+            int ringer = gMirrorBuf.getInt(0xC0040);
+            int musicVol = gMirrorBuf.getInt(0xC0044);
+            int musicMax = gMirrorBuf.getInt(0xC0048);
+            byte[] tzb = new byte[64];
+            for (int i = 0; i < 64; i++) tzb[i] = gMirrorBuf.get(0xC0080 + i);
+            int s2 = gMirrorBuf.getInt(0xC0008);
+            if (s1 != s2 || (s2 & 1) != 0) return;
+            int zlen = 0; while (zlen < tzb.length && tzb[zlen] != 0) zlen++;
+            String tz = new String(tzb, 0, zlen, java.nio.charset.StandardCharsets.UTF_8);
+            boolean changed = s2 != gHostStatusSeq;
+            gHostStatusSeq = s2;
+            gHostEpoch = epoch;
+            if (!tz.isEmpty()) gHostTz = tz;
+            gHostBattLevel = level; gHostBattStatus = status; gHostBattPlugged = plugged;
+            gHostBattTemp = temp; gHostBattVolt = volt;
+            gHostWifi = wifi; gHostWifiLevel = wifiLevel; gHostMobile = mobile; gHostAirplane = airplane;
+            gHostRinger = ringer; gHostMusicVol = musicVol; gHostMusicMax = musicMax;
+            if (!tz.isEmpty()) {
+                try { java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(tz)); } catch (Throwable ig) {}
+            }
+            if (changed) {
+                sendHostDemoMode("sync");
+                long now = System.currentTimeMillis();
+                if (now - gLastHostStatusLog > 5000) {
+                    gLastHostStatusLog = now;
+                    System.out.println("SystemServerProbe: HostStatus applied batt=" + level + " status=" + status + " plugged=" + plugged + " wifi=" + wifi + " lvl=" + wifiLevel + " mobile=" + mobile + " ringer=" + ringer + " tz=" + tz + " tzoff=" + tzoff);
+                    System.out.flush();
+                }
+            }
+        } catch (Throwable t) { }
+    }
+    static void scheduleHostStatus() {
+        if (gHostStatusScheduled) return;
+        gHostStatusScheduled = true;
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                try { processHostStatus(); } catch (Throwable t) { }
+                h.postDelayed(this, 500L);
+            }
+        }, 600L);
+    }
     static android.view.View mirrorFindRootView(String titleNeedle) {
         try {
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
@@ -1593,6 +1720,7 @@ public class SystemServerProbe {
                 }
             }, 700L);
             scheduleHostInput();
+            scheduleHostStatus();
             System.out.println("SystemServerProbe: Mirror renderer scheduled (event-driven, max 60 Hz)");
             System.out.flush();
         } catch (Throwable t) { System.out.println("SystemServerProbe: Mirror schedule FAIL " + t); }
@@ -2061,11 +2189,30 @@ public class SystemServerProbe {
     }
     static Object makeFakeHealthInfo(Class<?> hi) throws Exception {
         Object o = hi.getConstructor().newInstance();
+        int level = gHostBattLevel;
+        int status = gHostBattStatus;
+        int plugged = gHostBattPlugged;
+        int temp = gHostBattTemp;
+        int volt = gHostBattVolt;
+        if (level < 0 || level > 100) level = 80;
+        if (status < 1 || status > 5) status = plugged != 0 ? 2 : 3;
         for (String fn : new String[]{"batteryLevel","batteryStatus","batteryCapacityLevel","batteryTemperatureTenthsCelsius","batteryVoltageMillivolts","batteryChargeCounterUah","batteryCurrentMicroamps"}) {
-            try { hi.getField(fn).setInt(o, fn.equals("batteryLevel") ? 80 : fn.equals("batteryStatus") ? 2 : fn.equals("batteryCapacityLevel") ? 5 : fn.equals("batteryTemperatureTenthsCelsius") ? 300 : fn.equals("batteryVoltageMillivolts") ? 4200 : 0); } catch (Throwable ignore) {}
+            int val = 0;
+            if (fn.equals("batteryLevel")) val = level;
+            else if (fn.equals("batteryStatus")) val = status;
+            else if (fn.equals("batteryCapacityLevel")) val = 5;
+            else if (fn.equals("batteryTemperatureTenthsCelsius")) val = temp;
+            else if (fn.equals("batteryVoltageMillivolts")) val = volt;
+            try { hi.getField(fn).setInt(o, val); } catch (Throwable ignore) {}
         }
-        for (String fn : new String[]{"batteryPresent","chargerAcOnline"}) {
-            try { hi.getField(fn).setBoolean(o, true); } catch (Throwable ignore) {}
+        boolean ac = (plugged & 1) != 0;
+        boolean usb = (plugged & 2) != 0;
+        boolean wireless = (plugged & 4) != 0;
+        for (String fn : new String[]{"batteryPresent","chargerAcOnline","chargerUsbOnline","chargerWirelessOnline"}) {
+            try {
+                boolean v = fn.equals("batteryPresent") || (fn.equals("chargerAcOnline") && ac) || (fn.equals("chargerUsbOnline") && usb) || (fn.equals("chargerWirelessOnline") && wireless);
+                hi.getField(fn).setBoolean(o, v);
+            } catch (Throwable ignore) {}
         }
         return o;
     }
@@ -2091,13 +2238,20 @@ public class SystemServerProbe {
                     final Object cb = a[0];
                     final Class<?> cbIface = m.getParameterTypes()[0];
                     final Class<?> hiCls = Class.forName("android.hardware.health.HealthInfo");
+                    gHealthCb = cb; gHealthInfoCls = hiCls;
+                    try { gHealthCbOn = cbIface.getMethod("healthInfoChanged", hiCls); } catch (Throwable ig) {}
                     Thread t = new Thread(() -> {
+                        int lastSent = -999;
                         try {
                             Thread.sleep(100L);
-                            Object hi = makeFakeHealthInfo(hiCls);
                             Method on = cbIface.getMethod("healthInfoChanged", hiCls);
-                            on.invoke(cb, hi);
-                            System.out.println("SystemServerProbe: delivered fake HealthInfo callback");
+                            while (true) {
+                                Object hi = makeFakeHealthInfo(hiCls);
+                                on.invoke(cb, hi);
+                                if (lastSent == -999) System.out.println("SystemServerProbe: delivered fake HealthInfo callback");
+                                lastSent = gHostBattLevel;
+                                Thread.sleep(1000L);
+                            }
                         } catch (Throwable e) {
                             System.out.println("SystemServerProbe: HealthInfo callback FAIL " + e);
                         }
