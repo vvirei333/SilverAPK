@@ -5,6 +5,7 @@ import java.util.Map;
 
 public class SystemServerProbe {
     static final java.util.Map<String, ClassLoader> gApexLoaders = new java.util.HashMap<>();
+    static Map<String, IBinder> gLocal;
     static void resetServiceSingleton(String clsName, String fieldName) {
         try {
             Class<?> c = Class.forName(clsName);
@@ -72,6 +73,181 @@ public class SystemServerProbe {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("SystemServerProbe: refreshSystemPackageManager FAIL " + c);
         }
+    }
+    static java.lang.reflect.Field findFieldRecursive(Object obj, String name) {
+        for (Class<?> c = obj.getClass(); c != null; c = c.getSuperclass()) {
+            try { java.lang.reflect.Field f = c.getDeclaredField(name); f.setAccessible(true); return f; } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+    static Object findOuterPms(Object obj) {
+        for (Class<?> c = obj.getClass(); c != null; c = c.getSuperclass()) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (f.getType().getName().equals("com.android.server.pm.PackageManagerService")) {
+                    try { f.setAccessible(true); return f.get(obj); } catch (Throwable ignore) {}
+                }
+            }
+        }
+        return null;
+    }
+    static void patchCeDataInodes(IBinder packageBinder) {
+        try {
+            Object pms = packageBinder;
+            System.out.println("SystemServerProbe: ceDataInode packageBinder=" + pms.getClass().getName());
+            java.lang.reflect.Field settingsF = findFieldRecursive(pms, "mSettings");
+            if (settingsF == null) {
+                Object outer = findOuterPms(pms);
+                if (outer != null) {
+                    System.out.println("SystemServerProbe: ceDataInode using outer=" + outer.getClass().getName());
+                    pms = outer;
+                    settingsF = findFieldRecursive(pms, "mSettings");
+                }
+            }
+            if (settingsF == null) { System.out.println("SystemServerProbe: ceDataInode patch FAIL no mSettings"); return; }
+            Object settings = settingsF.get(pms);
+            java.lang.reflect.Field packagesF = settings.getClass().getDeclaredField("mPackages");
+            packagesF.setAccessible(true);
+            Map<?, ?> packages = (Map<?, ?>) packagesF.get(settings);
+            int states = 0, patched = 0, missing = 0;
+            for (Object ps : packages.values()) {
+                try {
+                    java.lang.reflect.Field usF = ps.getClass().getDeclaredField("mUserStates");
+                    usF.setAccessible(true);
+                    android.util.SparseArray<?> arr = (android.util.SparseArray<?>) usF.get(ps);
+                    if (arr == null) continue;
+                    for (int i = 0; i < arr.size(); i++) {
+                        Object st = arr.valueAt(i);
+                        states++;
+                        try {
+                            java.lang.reflect.Field ceF = st.getClass().getDeclaredField("mCeDataInode");
+                            ceF.setAccessible(true);
+                            if (ceF.getLong(st) <= 0L) ceF.setLong(st, 1L);
+                            patched++;
+                        } catch (Throwable ignore) { missing++; }
+                    }
+                } catch (Throwable ignore) {}
+            }
+            System.out.println("SystemServerProbe: ceDataInode patch packages=" + packages.size() + " states=" + states + " patched=" + patched + " missing=" + missing);
+            final Map<?, ?> fpackages = packages;
+            try {
+                Object sps = fpackages.get("com.android.systemui");
+                if (sps != null) {
+                    java.lang.reflect.Field usF = sps.getClass().getDeclaredField("mUserStates");
+                    usF.setAccessible(true);
+                    android.util.SparseArray<?> arr = (android.util.SparseArray<?>) usF.get(sps);
+                    for (int i = 0; i < arr.size(); i++) {
+                        Object st = arr.valueAt(i);
+                        System.out.println("SystemServerProbe: ceDataInode verify systemui key=" + arr.keyAt(i) + " state=" + st.getClass().getName() + " ce=" + findFieldRecursive(st, "mCeDataInode").getLong(st));
+                    }
+                } else {
+                    System.out.println("SystemServerProbe: ceDataInode verify systemui NOT FOUND in mPackages");
+                }
+            } catch (Throwable tv) { System.out.println("SystemServerProbe: ceDataInode verify FAIL " + tv); }
+            Thread ceMon = new Thread(() -> {
+                for (int li = 0; li < 2000; li++) {
+                    try {
+                        Thread.sleep(100L);
+                        Object ps = fpackages.get("com.android.systemui");
+                        if (ps == null) continue;
+                        java.lang.reflect.Field usF = ps.getClass().getDeclaredField("mUserStates");
+                        usF.setAccessible(true);
+                        android.util.SparseArray<?> arr = (android.util.SparseArray<?>) usF.get(ps);
+                        Object st = arr.get(0);
+                        if (st == null) { System.out.println("SystemServerProbe: CE_MON systemui user0 state null"); continue; }
+                        java.lang.reflect.Field ceF = findFieldRecursive(st, "mCeDataInode");
+                        long ce = ceF.getLong(st);
+                        if (ce <= 0) {
+                            System.out.println("SystemServerProbe: CE_MON systemui ce=0 again -> re-patch");
+                            ceF.setLong(st, 1L);
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            }, "CeInodeMonitor");
+            ceMon.setDaemon(true);
+            ceMon.start();
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: ceDataInode patch FAIL " + c);
+        }
+    }
+    static void checkAlarmList(java.util.List list, String label, java.util.Iterator it) {
+        while (it.hasNext()) {
+            Object al = it.next();
+            if (al == null || !al.getClass().getName().equals("com.android.server.alarm.Alarm")) continue;
+            Object op = null;
+            try { op = findFieldRecursive(al, "operation").get(al); } catch (Throwable ignore) {}
+            if (op == null) {
+                StringBuilder sb = new StringBuilder("SystemServerProbe: ALARM_WITH_NULL_OP removing from " + label + " ");
+                for (java.lang.reflect.Field fld : al.getClass().getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(fld.getModifiers())) continue;
+                    try { fld.setAccessible(true); sb.append(fld.getName()).append('=').append(fld.get(al)).append(' '); } catch (Throwable ignore) {}
+                }
+                System.out.println(sb.toString());
+                System.out.flush();
+                it.remove();
+            }
+        }
+    }
+    static void startAlarmMonitor() {
+        Thread t = new Thread(() -> {
+            int dbg = 0;
+            for (int loop = 0; loop < 4000; loop++) {
+                try {
+                    Thread.sleep(10L);
+                    IBinder ab = gLocal == null ? null : gLocal.get("alarm");
+                    if (ab == null) continue;
+                    Object ams = ab;
+                    if (findFieldRecursive(ams, "mAlarmStore") == null || findFieldRecursive(ams, "mLock") == null) {
+                        for (Class<?> c = ab.getClass(); c != null && findFieldRecursive(ams, "mAlarmStore") == null; c = c.getSuperclass()) {
+                            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                                if (f.getType().getName().equals("com.android.server.alarm.AlarmManagerService")) {
+                                    f.setAccessible(true);
+                                    Object outer = f.get(ab);
+                                    if (outer != null) ams = outer;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    java.lang.reflect.Field lf = findFieldRecursive(ams, "mLock");
+                    Object lockObj = lf != null ? lf.get(ams) : null;
+                    if (dbg < 3) {
+                        dbg++;
+                        System.out.println("SystemServerProbe: alarmMonitor binder=" + ab.getClass().getName() + " ams=" + ams.getClass().getName());
+                    }
+                    synchronized (lockObj != null ? lockObj : ams) {
+                        for (java.lang.reflect.Field f : ams.getClass().getDeclaredFields()) {
+                            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                            f.setAccessible(true);
+                            Object v = f.get(ams);
+                            if (v == null) continue;
+                            if (v instanceof java.util.List) {
+                                checkAlarmList((java.util.List) v, "AM." + f.getName(), ((java.util.List) v).iterator());
+                            } else if (v instanceof android.util.SparseArray) {
+                                android.util.SparseArray sa = (android.util.SparseArray) v;
+                                for (int i = 0; i < sa.size(); i++) {
+                                    Object sv = sa.valueAt(i);
+                                    if (sv instanceof java.util.List) checkAlarmList((java.util.List) sv, "AM." + f.getName() + "[" + sa.keyAt(i) + "]", ((java.util.List) sv).iterator());
+                                }
+                            } else if (f.getName().equals("mAlarmStore")) {
+                                for (java.lang.reflect.Field sf : v.getClass().getDeclaredFields()) {
+                                    if (java.lang.reflect.Modifier.isStatic(sf.getModifiers())) continue;
+                                    sf.setAccessible(true);
+                                    Object sv = sf.get(v);
+                                    if (sv instanceof java.util.List) checkAlarmList((java.util.List) sv, "store." + sf.getName(), ((java.util.List) sv).iterator());
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable e) {
+                    if (dbg < 5) { dbg++; System.out.println("SystemServerProbe: alarmMonitor err " + e); }
+                }
+            }
+        }, "AlarmMonitor");
+        t.setDaemon(true);
+        t.start();
     }
     static void setField(Object obj, String name, Object val) {
         try {
@@ -322,6 +498,7 @@ public class SystemServerProbe {
 
         Class<?> sm = Class.forName("android.os.ServiceManager");
         final Map<String, IBinder> local = new HashMap<>();
+        gLocal = local;
         final Map<String, Object> localSvcs = new HashMap<>();
         Class<?> svcCls = Class.forName("android.os.Service");
         Class<?> metaCls = Class.forName("android.os.ServiceWithMetadata");
@@ -338,6 +515,11 @@ public class SystemServerProbe {
             if (n.equals("addService")) {
                 IBinder b = (IBinder) a[1];
                 local.put(key, b);
+                try {
+                    Field cacheF0 = sm.getDeclaredField("sCache");
+                    cacheF0.setAccessible(true);
+                    ((Map<?, ?>) cacheF0.get(null)).remove(key);
+                } catch (Throwable ignore) {}
                 Object svc = svcCls.getConstructor().newInstance();
                 Object meta = metaCls.getConstructor().newInstance();
                 metaCls.getField("service").set(meta, b);
@@ -352,6 +534,7 @@ public class SystemServerProbe {
                 if (key.equals("package")) {
                     clearStaticField("android.app.ActivityThread", "sPackageManager");
                     refreshSystemPackageManager(b);
+                    patchCeDataInodes(b);
                 }
                 return null;
             }
@@ -760,6 +943,7 @@ public class SystemServerProbe {
             raf.close();
             System.out.println("SystemServerProbe: prepared fake_frp size=" + fakeFrp.length() + " path=" + fakeFrp.getAbsolutePath());
         } catch (Throwable tf) { System.out.println("SystemServerProbe: prepare fake_frp FAIL " + tf); }
+        startAlarmMonitor();
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
         Class<?> ss = Class.forName("com.android.server.SystemServer");
