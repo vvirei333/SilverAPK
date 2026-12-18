@@ -528,6 +528,15 @@ public class SystemServerProbe {
     static void scheduleWindowDiag() {
         try {
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() { probeDisplayTokensLabel("t+0.5s"); tryExperimentB("t+0.5s"); }
+            }, 500L);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() { tryHostLayerRedirect("t+0.5s"); }
+            }, 500L);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() { tryHostLayerRedirect("t+1.5s"); }
+            }, 1500L);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override public void run() { dumpWindowState("t+2s"); }
             }, 2000L);
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -535,8 +544,174 @@ public class SystemServerProbe {
             }, 5000L);
         } catch (Throwable t) { System.out.println("SystemServerProbe: window diag sched FAIL " + t); }
     }
+    static void probeDisplayTokensLabel(String label) {
+        try {
+            Class<?> dc = Class.forName("com.android.server.display.DisplayControl");
+            java.lang.reflect.Method mGetIds = dc.getMethod("getPhysicalDisplayIds");
+            java.lang.reflect.Method mGetTok = dc.getMethod("getPhysicalDisplayToken", long.class);
+            long[] ids = null;
+            try { ids = (long[]) mGetIds.invoke(null); System.out.println("SystemServerProbe: DCTRL " + label + " physicalIds=" + java.util.Arrays.toString(ids)); }
+            catch (Throwable t) { Throwable c = t.getCause()!=null?t.getCause():t; System.out.println("SystemServerProbe: DCTRL " + label + " getPhysicalDisplayIds ERR " + c); }
+            if (ids != null) for (long id : ids) {
+                try { Object tok = mGetTok.invoke(null, id); System.out.println("SystemServerProbe: DCTRL " + label + " token(" + id + ")=" + tok + " cls=" + (tok==null?null:tok.getClass().getName())); }
+                catch (Throwable t) { Throwable c = t.getCause()!=null?t.getCause():t; System.out.println("SystemServerProbe: DCTRL " + label + " token(" + id + ") ERR " + c); }
+            }
+            Class<?> smc = Class.forName("android.os.ServiceManager");
+            Object wms = smc.getMethod("getService", String.class).invoke(null, "window");
+            Object root = null;
+            java.lang.reflect.Field rf = findFieldRecursive(wms, "mRoot");
+            if (rf != null) root = rf.get(wms);
+            System.out.println("SystemServerProbe: DCTRL " + label + " wms=" + wms + " root=" + (root==null?null:root.getClass().getName()));
+            if (root != null) {
+                for (java.lang.reflect.Field f : root.getClass().getDeclaredFields()) {
+                    String n = f.getName();
+                    if (!n.toLowerCase().contains("display")) continue;
+                    try { f.setAccessible(true); Object v = f.get(root); System.out.println("SystemServerProbe: DCTRL " + label + " root." + n + "=" + v + " cls=" + (v==null?null:v.getClass().getName())); } catch (Throwable tt) {}
+                }
+                Object dcObj = root.getClass().getMethod("getDefaultDisplay").invoke(root);
+                if (dcObj != null) {
+                    System.out.println("SystemServerProbe: DCTRL " + label + " defaultDisplay cls=" + dcObj.getClass().getName());
+                    for (Class<?> cc = dcObj.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) {
+                        for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                            String n = f.getName();
+                            if (!(n.equals("mDisplayToken") || n.equals("mDisplayId") || n.equals("mDisplayInfo") || n.equals("mDisplayContent") || n.contains("LayerStack") || n.contains("Surface") || n.contains("Root"))) continue;
+                            try { f.setAccessible(true); Object v = f.get(dcObj); String vs = String.valueOf(v); if (vs.length() > 160) vs = vs.substring(0,160)+"..."; System.out.println("SystemServerProbe: DCTRL " + label + " DC." + n + "=" + vs + " cls=" + (v==null?null:v.getClass().getName())); } catch (Throwable tt) {}
+                        }
+                    }
+                    System.out.println("SystemServerProbe: DCTRL " + label + " DC all field names:");
+                    StringBuilder names = new StringBuilder();
+                    for (Class<?> cc = dcObj.getClass(); cc != null && cc != Object.class; cc = cc.getSuperclass()) for (java.lang.reflect.Field f : cc.getDeclaredFields()) { if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) names.append(f.getName()).append(" "); }
+                    System.out.println("SystemServerProbe: DCTRL " + label + " DC fields " + names);
+                }
+            }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: DCTRL " + label + " FAIL " + t); }
+        System.out.flush();
+    }
+    static android.view.SurfaceControl gOverlaySc;
+    static android.view.Surface gOverlaySurface;
+    static void tryExperimentB(String label) {
+        try {
+            Object token = null;
+            try {
+                Class<?> dc = Class.forName("com.android.server.display.DisplayControl");
+                long[] ids = (long[]) dc.getMethod("getPhysicalDisplayIds").invoke(null);
+                if (ids != null && ids.length > 0) token = dc.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+            } catch (Throwable t) { System.out.println("SystemServerProbe: EXPB " + label + " phys token ERR " + (t.getCause()!=null?t.getCause():t)); }
+            // prefer WMS offscreen display token if present
+            Object wms = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "window");
+            Object root = findFieldRecursive(wms, "mRoot").get(wms);
+            Object wmsToken = null;
+            try {
+                Object dcObj = root.getClass().getMethod("getDefaultDisplay").invoke(root);
+                java.lang.reflect.Field tokf = findFieldRecursive(dcObj, "mDisplayToken");
+                if (tokf != null) { wmsToken = tokf.get(dcObj); System.out.println("SystemServerProbe: EXPB " + label + " DCont token=" + wmsToken + " cls=" + (wmsToken==null?null:wmsToken.getClass().getName())); }
+                else System.out.println("SystemServerProbe: EXPB " + label + " mDisplayToken field not found on " + dcObj.getClass().getName());
+            } catch (Throwable t) { System.out.println("SystemServerProbe: EXPB " + label + " get WMS token ERR " + t); }
+            if (gOverlaySc == null) {
+                android.view.SurfaceControl.Builder b = new android.view.SurfaceControl.Builder()
+                    .setName("silver-host-overlay")
+                    .setBufferSize(1240, 2772)
+                    .setFormat(android.graphics.PixelFormat.TRANSLUCENT);
+                try { b.setParent(null); } catch (Throwable ig) {}
+                gOverlaySc = b.build();
+                gOverlaySurface = new android.view.Surface(gOverlaySc);
+                System.out.println("SystemServerProbe: EXPB created overlay sc=" + gOverlaySc + " surface=" + gOverlaySurface + " valid=" + gOverlaySurface.isValid());
+            }
+            Class<?> txCls = android.view.SurfaceControl.Transaction.class;
+            java.lang.reflect.Method mSetDisplaySurface = txCls.getMethod("setDisplaySurface", IBinder.class, android.view.Surface.class);
+            java.lang.reflect.Method mSetDisplayLayerStack = txCls.getMethod("setDisplayLayerStack", IBinder.class, int.class);
+            java.lang.reflect.Method mSetLayerStack = txCls.getMethod("setLayerStack", android.view.SurfaceControl.class, int.class);
+            android.view.SurfaceControl.Transaction tx = new android.view.SurfaceControl.Transaction();
+            mSetLayerStack.invoke(tx, gOverlaySc, 0);
+            tx.setLayer(gOverlaySc, 0x7ffffffe);
+            tx.setPosition(gOverlaySc, 0f, 0f);
+            tx.setAlpha(gOverlaySc, 1.0f);
+            try { txCls.getMethod("show", android.view.SurfaceControl.class).invoke(tx, gOverlaySc); } catch (Throwable ig) { System.out.println("SystemServerProbe: EXPB show method ERR " + ig); }
+            Object useTok = wmsToken != null ? wmsToken : token;
+            System.out.println("SystemServerProbe: EXPB " + label + " useToken=" + useTok + " wmsToken=" + wmsToken + " physToken=" + token);
+            if (useTok != null) {
+                try { mSetDisplayLayerStack.invoke(tx, (IBinder) useTok, 0); System.out.println("SystemServerProbe: EXPB " + label + " setDisplayLayerStack(0) OK"); } catch (Throwable t) { Throwable c = t.getCause()!=null?t.getCause():t; System.out.println("SystemServerProbe: EXPB " + label + " setDisplayLayerStack ERR " + c); }
+                try { mSetDisplaySurface.invoke(tx, (IBinder) useTok, gOverlaySurface); System.out.println("SystemServerProbe: EXPB " + label + " setDisplaySurface OK"); } catch (Throwable t) { Throwable c = t.getCause()!=null?t.getCause():t; System.out.println("SystemServerProbe: EXPB " + label + " setDisplaySurface ERR " + c); }
+            }
+            tx.apply();
+            try { txCls.getMethod("close").invoke(tx); } catch (Throwable ig) {}
+            System.out.println("SystemServerProbe: EXPB " + label + " apply done");
+        } catch (Throwable t) { System.out.println("SystemServerProbe: EXPB " + label + " FAIL " + t + (t.getCause()!=null?(" cause="+t.getCause()):"")); }
+        System.out.flush();
+    }
+    static void tryHostLayerRedirect(String label) {
+        try {
+            Class<?> txCls = android.view.SurfaceControl.Transaction.class;
+            java.lang.reflect.Method mSetLayerStack = null;
+            for (java.lang.reflect.Method mm : txCls.getMethods()) {
+                if (mm.getName().equals("setLayerStack") && mm.getParameterCount() == 2) mSetLayerStack = mm;
+            }
+            android.view.SurfaceControl.Transaction tx = new android.view.SurfaceControl.Transaction();
+            int applied = 0;
+            Class<?> smc = Class.forName("android.os.ServiceManager");
+            Object wms = smc.getMethod("getService", String.class).invoke(null, "window");
+            java.lang.reflect.Field mf = findFieldRecursive(wms, "mWindowMap");
+            if (mf != null) {
+                java.util.Map map = (java.util.Map) mf.get(wms);
+                if (map != null) for (Object o : map.values()) {
+                    try {
+                        java.lang.reflect.Field af = findFieldRecursive(o, "mAttrs");
+                        android.view.WindowManager.LayoutParams lp = (android.view.WindowManager.LayoutParams) af.get(o);
+                        String title = String.valueOf(lp.getTitle());
+                        if (!(title.contains("StatusBar") || title.contains("NotificationShade") || title.contains("ScreenDecorOverlay"))) continue;
+                        java.lang.reflect.Field scf = findFieldRecursive(o, "mSurfaceControl");
+                        android.view.SurfaceControl sc = (android.view.SurfaceControl) scf.get(o);
+                        if (sc == null || !sc.isValid()) continue;
+                        if (mSetLayerStack != null) mSetLayerStack.invoke(tx, sc, 0);
+                        tx.setLayer(sc, 0x7fffffff);
+                        tx.setPosition(sc, 0f, 0f);
+                        applied++;
+                        System.out.println("SystemServerProbe: HostRedirect " + label + " queued stack=0 z=max pos=0,0 WS " + title + " sc=" + sc);
+                    } catch (Throwable tt) {
+                        Throwable c = (tt instanceof java.lang.reflect.InvocationTargetException && tt.getCause() != null) ? tt.getCause() : tt;
+                        System.out.println("SystemServerProbe: HostRedirect " + label + " WS FAIL " + c);
+                    }
+                }
+            }
+            // Also target ViewRootImpl SurfaceControls (the actual BLAST layers)
+            try {
+                Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+                java.lang.reflect.Field sf = wmg.getDeclaredField("sDefaultWindowManager");
+                sf.setAccessible(true);
+                Object inst = sf.get(null);
+                java.lang.reflect.Field rf = wmg.getDeclaredField("mRoots");
+                rf.setAccessible(true);
+                java.util.List roots = inst == null ? null : (java.util.List) rf.get(inst);
+                if (roots != null) for (Object vr : roots) {
+                    try {
+                        java.lang.reflect.Field af = findFieldRecursive(vr, "mWindowAttributes");
+                        android.view.WindowManager.LayoutParams lp = (android.view.WindowManager.LayoutParams) af.get(vr);
+                        String title = String.valueOf(lp.getTitle());
+                        if (!(title.contains("StatusBar") || title.contains("NotificationShade") || title.contains("ScreenDecorOverlay"))) continue;
+                        java.lang.reflect.Field scf = findFieldRecursive(vr, "mSurfaceControl");
+                        android.view.SurfaceControl sc = (android.view.SurfaceControl) scf.get(vr);
+                        if (sc == null || !sc.isValid()) continue;
+                        if (mSetLayerStack != null) mSetLayerStack.invoke(tx, sc, 0);
+                        tx.setLayer(sc, 0x7fffffff);
+                        tx.setPosition(sc, 0f, 0f);
+                        applied++;
+                        System.out.println("SystemServerProbe: HostRedirect " + label + " queued stack=0 z=max pos=0,0 VRI " + title + " sc=" + sc);
+                    } catch (Throwable tt) {
+                        Throwable c = (tt instanceof java.lang.reflect.InvocationTargetException && tt.getCause() != null) ? tt.getCause() : tt;
+                        System.out.println("SystemServerProbe: HostRedirect " + label + " VRI FAIL " + c);
+                    }
+                }
+            } catch (Throwable t2) { System.out.println("SystemServerProbe: HostRedirect VRI outer FAIL " + t2); }
+            tx.apply();
+            try { java.lang.reflect.Method close = txCls.getMethod("close"); close.invoke(tx); } catch (Throwable ig) {}
+            System.out.println("SystemServerProbe: HostRedirect " + label + " apply done applied=" + applied);
+        } catch (Throwable t) { System.out.println("SystemServerProbe: HostRedirect " + label + " FAIL " + t); }
+        System.out.flush();
+    }
     static void dumpWindowState(String label) {
         try {
+            tryHostLayerRedirect(label);
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
             java.lang.reflect.Field sf = wmg.getDeclaredField("sDefaultWindowManager");
             sf.setAccessible(true);
