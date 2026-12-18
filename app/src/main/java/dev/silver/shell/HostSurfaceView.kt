@@ -128,11 +128,14 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private val gsiDock: List<GsiApp> by lazy { gsiDockIds.mapNotNull { id -> gsiApps.firstOrNull { it.id == id } } }
     private val gsiGrid: List<GsiApp> by lazy { gsiApps.filter { it.id !in gsiDockIds } }
 
+    private val customDesktopEnabled = false
     @Volatile private var openGsiApp: GsiApp? = null
     @Volatile private var desktopActive = false
     private var desktopDirty = false
     private var desktopAppsLoaded = false
     private var wallpaperDrawable: Drawable? = null
+    private var gsiWallpaper: Bitmap? = null
+    private var gsiWallpaperLoaded = false
     @Volatile private var desktopHits: List<DesktopHit> = emptyList()
     private var desktopLastMinute = -1L
     private var desktopPressActive = false
@@ -204,9 +207,12 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     private fun renderLoop(holder: SurfaceHolder) {
         var lastStatusWrite = 0L
+        var lastDrawNs = 0L
+        var hwCanvas = false
         while (running) {
             var canvas: Canvas? = null
             var drew = false
+            var wanted = false
             try {
                 val shouldDraw = synchronized(lock) {
                     refreshMirrorFrame()
@@ -229,19 +235,23 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     }
                     frame == 0L || mirrorDirty || guestDirty || touchDirty || desktopDirty
                 }
-                if (shouldDraw) {
-                    canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull()
-                        ?: holder.lockCanvas()
-                    if (canvas != null) {
-                        drawFrame(canvas)
-                        frame++
-                        drew = true
-                    }
+                wanted = shouldDraw
+                val nowNs = System.nanoTime()
+                if (shouldDraw && (lastDrawNs == 0L || nowNs - lastDrawNs >= 12_000_000L)) {
                     synchronized(lock) {
                         mirrorDirty = false
                         guestDirty = false
                         touchDirty = false
                         desktopDirty = false
+                    }
+                    val hw = runCatching { holder.lockHardwareCanvas() }.getOrNull()
+                    canvas = hw ?: holder.lockCanvas()
+                    hwCanvas = hw != null
+                    if (canvas != null) {
+                        drawFrame(canvas)
+                        frame++
+                        drew = true
+                        lastDrawNs = System.nanoTime()
                     }
                 }
                 processCommands()
@@ -264,13 +274,13 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                                 "dev=${if (shared != null) "mapped" else "missing"} " +
                                 "guest=${guestW}x${guestH} seq=$lastSeq " +
                                 "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
-                                "mirrorFrames=$mirrorFrames desktop=${if (desktopActive) 1 else 0}\n",
+                                "mirrorFrames=$mirrorFrames desktop=${if (desktopActive) 1 else 0} hw=${if (hwCanvas) 1 else 0} wp=${gsiWallpaper?.width ?: 0}x${gsiWallpaper?.height ?: 0}\n",
                         )
                     }
                 }
             }
             try {
-                Thread.sleep(if (drew) 16L else 66L)
+                Thread.sleep(if (drew || wanted) 2L else 5L)
             } catch (_: InterruptedException) {
                 break
             }
@@ -590,6 +600,16 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             tb.order(ByteOrder.LITTLE_ENDIAN)
             tb.position(MIRROR_TILEDATA_OFF + i * stride)
             tb.asIntBuffer().get(mirrorPixels, 0, need)
+            // Probe composes from Bitmap.copyPixelsToBuffer() raw RGBA bytes read as
+            // little-endian ints (ABGR). Bitmap.setPixels() below expects ARGB ints,
+            // so swap R and B for the changed tile.
+            for (pi in 0 until need) {
+                val v = mirrorPixels[pi]
+                mirrorPixels[pi] = (v and -16777216) or
+                    ((v and 0xFF) shl 16) or
+                    (v and 0xFF00) or
+                    ((v ushr 16) and 0xFF)
+            }
             val s2 = buf.getInt(seqOff)
             if (s1 != s2 || (s2 and 1) != 0) continue
             var tileBmp = mirrorTileBitmaps[i]
@@ -621,6 +641,31 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 mirrorLastLog = now
             }
         }
+    }
+
+    private fun drawGsiWallpaper(canvas: Canvas) {
+        if (!gsiWallpaperLoaded) {
+            gsiWallpaperLoaded = true
+            gsiWallpaper = runCatching {
+                context.assets.open("silver/gsi_default_wallpaper.png").use { ins ->
+                    android.graphics.BitmapFactory.decodeStream(ins)
+                }
+            }.getOrNull()
+        }
+        val bmp = gsiWallpaper ?: return
+        val cw = canvas.width.toFloat()
+        val ch = canvas.height.toFloat()
+        val bw = bmp.width.toFloat()
+        val bh = bmp.height.toFloat()
+        // Center-crop like a real Android wallpaper (fills the screen).
+        val scale = maxOf(cw / bw, ch / bh)
+        val dw = bw * scale
+        val dh = bh * scale
+        val left = (cw - dw) * 0.5f
+        val top = (ch - dh) * 0.5f
+        paint.isFilterBitmap = true
+        canvas.drawBitmap(bmp, null, android.graphics.RectF(left, top, left + dw, top + dh), paint)
+        paint.isFilterBitmap = false
     }
 
     private fun drawMirror(canvas: Canvas, clearBackground: Boolean = true): Boolean {
@@ -1070,7 +1115,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
         desktopTextPaint.textSize = 44f
         desktopTextPaint.color = Color.WHITE
-        canvas.drawText("SilverOS GSI", 135f, 1550f, desktopTextPaint)
+        canvas.drawText("WerewolfOS GSI", 135f, 1550f, desktopTextPaint)
         desktopTextPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         desktopTextPaint.textSize = 32f
         desktopTextPaint.color = 0xFFB8BECC.toInt()
@@ -1320,7 +1365,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     "Display" to "60 Hz",
                     "Wallpaper & style" to "Host wallpaper",
                     "Security & privacy" to "Protected",
-                    "About phone" to "SilverOS GSI · Android 16",
+                    "About phone" to "WerewolfOS GSI · Android 16",
                 )
                 var y = 280f
                 for ((title, sub) in rows) {
@@ -1499,7 +1544,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 desktopTextPaint.textSize = 38f
                 desktopTextPaint.color = 0xFFDCE0EA.toInt()
                 canvas.drawText("about:gsi-home", 150f, 400f, desktopTextPaint)
-                val cards = listOf("GSI Start" to "Welcome to the built-in browser", "System info" to "Android 16 · SilverOS GSI", "Local pages" to "No host applications or data")
+                val cards = listOf("GSI Start" to "Welcome to the built-in browser", "System info" to "Android 16 · WerewolfOS GSI", "Local pages" to "No host applications or data")
                 var y = 560f
                 for ((t, sub) in cards) {
                     drawGsiCard(canvas, 80f, y, mw - 80f, y + 200f, 0x1EFFFFFF)
@@ -1526,7 +1571,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 drawGsiCard(canvas, 110f, 1300f, mw - 110f, 1700f, 0x1EFFFFFF)
                 desktopTextPaint.textSize = 38f
                 desktopTextPaint.color = 0xFFD5D9E4.toInt()
-                canvas.drawText("Built into the SilverOS GSI image.", mw * 0.5f, 1450f, desktopTextPaint)
+                canvas.drawText("Built into the WerewolfOS GSI image.", mw * 0.5f, 1450f, desktopTextPaint)
                 desktopTextPaint.textSize = 32f
                 desktopTextPaint.color = 0xFFAAB0BF.toInt()
                 canvas.drawText("No host applications or host app data are used.", mw * 0.5f, 1530f, desktopTextPaint)
@@ -1587,11 +1632,24 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val ch = canvas.height
         if (haveMirror) {
             if (desktopActive) {
-                val open = openGsiApp
-                if (open != null) drawGsiApp(canvas, open) else drawDesktop(canvas)
-                drawMirror(canvas, clearBackground = false)
+                if (customDesktopEnabled) {
+                    val open = openGsiApp
+                    if (open != null) drawGsiApp(canvas, open) else drawDesktop(canvas)
+                    drawMirror(canvas, clearBackground = false)
+                } else {
+                    // Real crDroid Launcher3 from the GSI image is the full-screen
+                    // base window. Its transparent wallpaper area sits over the
+                    // GSI default wallpaper (framework-res default_wallpaper.png).
+                    canvas.drawColor(Color.BLACK)
+                    drawGsiWallpaper(canvas)
+                    drawMirror(canvas, clearBackground = false)
+                }
             } else {
-                drawMirror(canvas, clearBackground = true)
+                // Real GSI/launcher windows (desktopActive may be false here):
+                // draw the GSI default wallpaper behind the transparent mirror.
+                canvas.drawColor(Color.BLACK)
+                drawGsiWallpaper(canvas)
+                drawMirror(canvas, clearBackground = false)
             }
         } else {
         canvas.drawColor(Color.rgb(10, 16, 22))
@@ -1700,7 +1758,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
-        if (!desktopActive) {
+        if (!desktopActive || !customDesktopEnabled) {
             val type = when (action) {
                 MotionEvent.ACTION_DOWN -> 0
                 MotionEvent.ACTION_MOVE -> 1

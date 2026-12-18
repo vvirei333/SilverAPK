@@ -369,6 +369,9 @@ public class SystemServerProbe {
                         System.out.println("SystemServerProbe: SystemUI startup complete");
                         System.out.flush();
                         scheduleWindowDiag();
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                            @Override public void run() { try { startLauncherInProcess(); } catch (Throwable t) { System.out.println("SystemServerProbe: Launcher3 schedule FAIL " + t); } }
+                        }, 2500L);
                     } catch (Throwable t) {
                         printThrowableChain("SUI", t);
                     } finally {
@@ -573,6 +576,351 @@ public class SystemServerProbe {
         System.out.println("SystemServerProbe: SystemUI startSystemUserServicesIfNeeded-equivalent returned");
         System.out.flush();
     }
+    static volatile Object gLauncherApp;
+    static volatile Object gLauncherActivity;
+    static volatile Object gLauncherDecor;
+    static volatile Object gLauncherLoadedApk;
+    static volatile Object gLauncherToken;
+    static volatile Object gLauncherSuiCl;
+    static void diagUserUnlocked(Object activity) {
+        try {
+            java.lang.reflect.Method gs = findMethodRecursive(activity.getClass(), "getSystemService", String.class);
+            Object um = gs != null ? gs.invoke(activity, "user") : null;
+            System.out.println("SystemServerProbe: diag user service from activity ctx=" + um + " cls=" + (um == null ? null : um.getClass().getName()));
+            if (um != null) {
+                java.lang.reflect.Field msF = findFieldRecursive(um, "mService");
+                Object ms = msF != null ? msF.get(um) : null;
+                System.out.println("SystemServerProbe: diag UserManager.mService=" + ms + " cls=" + (ms == null ? null : ms.getClass().getName()));
+                for (String mn : new String[]{"isUserUnlockingOrUnlocked", "isUserUnlocked", "isUserRunning"}) {
+                    try {
+                        java.lang.reflect.Method mm = um.getClass().getMethod(mn, int.class);
+                        Object r = mm.invoke(um, Integer.valueOf(0));
+                        System.out.println("SystemServerProbe: diag UserManager." + mn + "(0)=" + r);
+                    } catch (Throwable t) { System.out.println("SystemServerProbe: diag UserManager." + mn + " FAIL " + t); }
+                }
+                if (ms != null) {
+                    try {
+                        java.lang.reflect.Method mm = Class.forName("android.os.IUserManager").getMethod("isUserUnlockingOrUnlocked", int.class);
+                        System.out.println("SystemServerProbe: diag direct IUserManager.isUserUnlockingOrUnlocked(0)=" + mm.invoke(ms, Integer.valueOf(0)));
+                    } catch (Throwable t) { System.out.println("SystemServerProbe: diag direct IUserManager FAIL " + (t.getCause() != null ? t.getCause() : t)); }
+                }
+            }
+            Object appb = null;
+            try {
+                Class<?> smc = Class.forName("android.os.ServiceManager");
+                appb = smc.getMethod("getService", String.class).invoke(null, "appwidget");
+            } catch (Throwable t) { System.out.println("SystemServerProbe: diag get appwidget FAIL " + t); }
+            System.out.println("SystemServerProbe: diag appwidget service=" + appb + " cls=" + (appb == null ? null : appb.getClass().getName()));
+            if (appb != null) {
+                java.lang.reflect.Field muF = findFieldRecursive(appb, "mUserManager");
+                Object mu = muF != null ? muF.get(appb) : null;
+                System.out.println("SystemServerProbe: diag AppWidget mUserManager=" + mu + " cls=" + (mu == null ? null : mu.getClass().getName()));
+                if (mu != null) {
+                    try {
+                        java.lang.reflect.Method mm = mu.getClass().getMethod("isUserUnlockingOrUnlocked", int.class);
+                        System.out.println("SystemServerProbe: diag AppWidget.mUserManager.isUserUnlockingOrUnlocked(0)=" + mm.invoke(mu, Integer.valueOf(0)));
+                    } catch (Throwable t) { System.out.println("SystemServerProbe: diag AppWidget check FAIL " + t); }
+                    java.lang.reflect.Field msF = findFieldRecursive(mu, "mService");
+                    System.out.println("SystemServerProbe: diag AppWidget mUserManager.mService=" + (msF != null ? msF.get(mu) : null));
+                }
+                java.lang.reflect.Field ctxF = findFieldRecursive(appb, "mContext");
+                System.out.println("SystemServerProbe: diag AppWidget mContext=" + (ctxF != null ? ctxF.get(appb) : null));
+            }
+            // Local user service state
+            Object usvc = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "user");
+            System.out.println("SystemServerProbe: diag local user service=" + usvc + " cls=" + (usvc == null ? null : usvc.getClass().getName()));
+            if (usvc != null) {
+                Object ws = findFieldRecursive(usvc, "mUserStates") != null ? findFieldRecursive(usvc, "mUserStates").get(usvc) : null;
+                java.lang.reflect.Field stF = ws != null ? findFieldRecursive(ws, "states") : null;
+                System.out.println("SystemServerProbe: diag WatchedUserStates.states=" + (stF != null ? stF.get(ws) : null));
+            }
+        } catch (Throwable t) { t.printStackTrace(System.out); }
+        System.out.flush();
+    }
+    static String safeInvokeBool(Object o, String name) {
+        try {
+            java.lang.reflect.Method m = o.getClass().getMethod(name);
+            m.setAccessible(true);
+            return String.valueOf(m.invoke(o));
+        } catch (Throwable t) { return "ERR:" + (t.getCause() != null ? t.getCause() : t); }
+    }
+    static String safeTokenVisible(Object ws) {
+        try {
+            java.lang.reflect.Field tf = findFieldRecursive(ws, "mToken");
+            Object tok = tf == null ? null : tf.get(ws);
+            if (tok == null) return "tok:null";
+            return "tokCls=" + tok.getClass().getName() + " isVisible=" + safeInvokeBool(tok, "isVisible")
+                + " isVisibleRequested=" + safeInvokeBool(tok, "isVisibleRequested");
+        } catch (Throwable t) { return "ERR:" + t; }
+    }
+    static void repairLauncherWindowVisibility() {
+        try {
+            Class<?> smc = Class.forName("android.os.ServiceManager");
+            Object wms = smc.getMethod("getService", String.class).invoke(null, "window");
+            java.lang.reflect.Field mf = findFieldRecursive(wms, "mWindowMap");
+            if (mf == null) { System.out.println("SystemServerProbe: Launcher3 repair no windowMap"); return; }
+            java.util.Map map = (java.util.Map) mf.get(wms);
+            if (map == null) return;
+            for (Object ws : map.values()) {
+                java.lang.reflect.Field af = findFieldRecursive(ws, "mAttrs");
+                android.view.WindowManager.LayoutParams lp = af == null ? null : (android.view.WindowManager.LayoutParams) af.get(ws);
+                if (lp == null || !"Launcher3".equals(String.valueOf(lp.getTitle()))) continue;
+                java.lang.reflect.Field animF = findFieldRecursive(ws, "mWinAnimator");
+                Object anim = animF == null ? null : animF.get(ws);
+                java.lang.reflect.Field dsF = anim == null ? null : findFieldRecursive(anim, "mDrawState");
+                java.lang.reflect.Field hidF = findFieldRecursive(ws, "mHidden");
+                java.lang.reflect.Field polF = findFieldRecursive(ws, "mPolicyVisibility");
+                System.out.println("SystemServerProbe: Launcher3 repair before hidden=" + (hidF != null ? hidF.get(ws) : "?")
+                    + " drawState=" + (dsF != null ? dsF.get(anim) : "?")
+                    + " policyVis=" + (polF != null ? polF.get(ws) : "?"));
+                if (hidF != null && hidF.getBoolean(ws)) {
+                    // isReadyForDisplay() requires isVisibleByPolicy(): mPolicyVisibility == 3.
+                    // Our synthetic overlay never went through policy visibility, leaving 2.
+                    if (polF != null && polF.getInt(ws) != 3) {
+                        int oldPol = polF.getInt(ws);
+                        polF.setInt(ws, 3);
+                        System.out.println("SystemServerProbe: Launcher3 repair policyVisibility " + oldPol + " -> 3");
+                    }
+                    if (dsF != null) dsF.setInt(anim, 3); // READY_TO_SHOW -> performShowLocked path
+                    System.out.println("SystemServerProbe: Launcher3 repair isReadyForDisplay=" + safeInvokeBool(ws, "isReadyForDisplay")
+                        + " tokenVisible=" + safeTokenVisible(ws));
+                    java.lang.reflect.Method ps = ws.getClass().getMethod("performShowLocked");
+                    ps.setAccessible(true);
+                    Object r = ps.invoke(ws);
+                    System.out.println("SystemServerProbe: Launcher3 repair performShowLocked -> " + r
+                        + " hidden=" + hidF.get(ws) + " drawStateAfter=" + (dsF != null ? dsF.get(anim) : "?")
+                        + " policyVis=" + (polF != null ? polF.get(ws) : "?"));
+                    try {
+                        java.lang.reflect.Method sched = wms.getClass().getMethod("scheduleAnimationLocked");
+                        sched.setAccessible(true);
+                        sched.invoke(wms);
+                    } catch (Throwable ig) {}
+                }
+                System.out.flush();
+                return;
+            }
+            System.out.println("SystemServerProbe: Launcher3 repair window state not found");
+        } catch (Throwable t) { System.out.println("SystemServerProbe: Launcher3 repair FAIL " + t); t.printStackTrace(System.out); }
+    }
+    static void startLauncherInProcess() {
+        System.out.println("SystemServerProbe: Launcher3 start requested");
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Field hf = atCls.getDeclaredField("sMainThreadHandler");
+            hf.setAccessible(true);
+            if (hf.get(null) == null) {
+                android.os.Looper mainL = android.os.Looper.getMainLooper();
+                if (mainL == null) mainL = android.os.Looper.myLooper();
+                hf.set(null, new android.os.Handler(mainL));
+                System.out.println("SystemServerProbe: installed ActivityThread.sMainThreadHandler at launcher start looper=" + mainL);
+            }
+        } catch (Throwable th) { System.out.println("SystemServerProbe: launcher install sMainThreadHandler FAIL " + th); }
+        try {
+            Object usvc = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "user");
+            if (usvc instanceof IBinder) markUserUnlocked((IBinder) usvc);
+        } catch (Throwable tu) { System.out.println("SystemServerProbe: Launcher3 pre-mark user FAIL " + tu); }
+        System.out.flush();
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            Object pm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
+            Class<?> ipmCls = Class.forName("android.content.pm.IPackageManager");
+            Object ai;
+            try {
+                ai = ipmCls.getMethod("getApplicationInfo", String.class, long.class, int.class).invoke(pm, "com.android.launcher3", 0L, 0);
+            } catch (Throwable e) {
+                System.out.println("SystemServerProbe: Launcher3 getApplicationInfo failed " + e);
+                return;
+            }
+            System.out.println("SystemServerProbe: Launcher3 ai=" + ai);
+            if (ai == null) { System.out.println("SystemServerProbe: Launcher3 ApplicationInfo null"); return; }
+            System.out.println("SystemServerProbe: Launcher3 sourceDir=" + getField(ai, "sourceDir") + " className=" + getField(ai, "className") + " uid=" + getFieldInt(ai, "uid"));
+            String data = System.getenv("ANDROID_DATA");
+            if (data == null || data.isEmpty()) data = "/data/user/0/dev.silver.shell/files";
+            java.io.File launcherData = new java.io.File(data, "launcher_data");
+            for (String sub : new String[]{"", "/files", "/cache", "/databases", "/shared_prefs", "/code_cache", "/no_backup"}) new java.io.File(launcherData, sub).mkdirs();
+            setField(ai, "dataDir", launcherData.getAbsolutePath());
+            try { setField(ai, "credentialProtectedDataDir", launcherData.getAbsolutePath()); } catch (Throwable ig) {}
+            try { setField(ai, "deviceProtectedDataDir", launcherData.getAbsolutePath()); } catch (Throwable ig) {}
+            try { setField(ai, "uid", 1000); } catch (Throwable ig) {}
+            System.out.println("SystemServerProbe: Launcher3 dataDir=" + getField(ai, "dataDir"));
+            Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
+            Object compat = compatCls.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
+            Object loadedApk = atCls.getMethod("getPackageInfoNoCheck", Class.forName("android.content.pm.ApplicationInfo"), compatCls).invoke(at, ai, compat);
+            gLauncherLoadedApk = loadedApk;
+            System.out.println("SystemServerProbe: Launcher3 loadedApk=" + loadedApk);
+            // Classloader: launcher APK + systemui APK + lineage platform jar.
+            ClassLoader sysCl = ClassLoader.getSystemClassLoader();
+            String patchDex = data + "/doublecheck_patch.dex";
+            String suiPatch = data + "/sui_patch.dex";
+            String apkPath = (String) getField(ai, "sourceDir");
+            String suiApk = null;
+            try {
+                Object sai = ipmCls.getMethod("getApplicationInfo", String.class, long.class, int.class).invoke(pm, "com.android.systemui", 0L, 0);
+                if (sai != null) suiApk = (String) getField(sai, "sourceDir");
+            } catch (Throwable ig) {}
+            ClassLoader parent = sysCl;
+            try {
+                if (new java.io.File(patchDex).isFile()) {
+                    java.io.File opt = new java.io.File(data + "/dalvik-cache-patch");
+                    opt.mkdirs();
+                    parent = new dalvik.system.DexClassLoader(patchDex, opt.getAbsolutePath(), null, sysCl);
+                    if (new java.io.File(suiPatch).isFile()) {
+                        parent = new SuiClassLoader(suiPatch, parent);
+                    }
+                }
+            } catch (Throwable tp) { System.out.println("SystemServerProbe: Launcher3 parent CL FAIL " + tp); }
+            StringBuilder cp = new StringBuilder(apkPath);
+            if (suiApk != null) cp.append(':').append(suiApk);
+            cp.append(":/system/framework/org.lineageos.platform.jar");
+            java.io.File lopt = new java.io.File(data + "/dalvik-cache-launcher");
+            lopt.mkdirs();
+            ClassLoader lcl = new SuiClassLoader(cp.toString(), parent);
+            gLauncherSuiCl = lcl;
+            java.lang.reflect.Field clF = findFieldRecursive(loadedApk, "mClassLoader");
+            if (clF != null) clF.set(loadedApk, lcl);
+            System.out.println("SystemServerProbe: Launcher3 classloader=" + lcl + " paths=" + cp);
+            System.out.flush();
+            java.lang.reflect.Method makeApp = loadedApk.getClass().getDeclaredMethod("makeApplication", boolean.class, Class.forName("android.app.Instrumentation"));
+            makeApp.setAccessible(true);
+            Object app = makeApp.invoke(loadedApk, false, null);
+            System.out.println("SystemServerProbe: Launcher3 app=" + app + " cls=" + (app == null ? null : app.getClass().getName()));
+            if (app == null) return;
+            gLauncherApp = app;
+            try {
+                android.content.Context lBase = ((android.app.Application) app).getBaseContext();
+                android.content.Context lDp = lBase.createDeviceProtectedStorageContext();
+                java.lang.reflect.Field lmb = findFieldRecursive(app, "mBase");
+                if (lmb != null) lmb.set(app, lDp);
+                if (lDp.getApplicationContext() != app) {
+                    java.lang.reflect.Field loc = findFieldRecursive(lDp, "mOuterContext");
+                    if (loc != null) loc.set(lDp, app);
+                }
+                System.out.println("SystemServerProbe: Launcher3 dp context base=" + lBase + " dp=" + lDp + " dpAppCtxIsApp=" + (lDp.getApplicationContext() == app));
+            } catch (Throwable tdp) { System.out.println("SystemServerProbe: Launcher3 dp context FAIL " + tdp); }
+            try { ((android.app.Application) app).onCreate(); } catch (Throwable t) { System.out.println("SystemServerProbe: Launcher3 Application.onCreate FAIL " + t); t.printStackTrace(System.out); }
+            System.out.println("SystemServerProbe: Launcher3 Application.onCreate returned");
+            System.out.flush();
+            java.lang.reflect.Field instF = atCls.getDeclaredField("mInstrumentation");
+            instF.setAccessible(true);
+            Object inst = instF.get(at);
+            if (inst == null) { inst = Class.forName("android.app.Instrumentation").getDeclaredConstructor().newInstance(); instF.set(at, inst); }
+            System.out.println("SystemServerProbe: Launcher3 instrumentation=" + inst);
+            String actName = "com.android.launcher3.uioverrides.QuickstepLauncher";
+            Object actInfo = null;
+            try {
+                Object cn = Class.forName("android.content.ComponentName").getConstructor(String.class, String.class).newInstance("com.android.launcher3", actName);
+                actInfo = ipmCls.getMethod("getActivityInfo", Class.forName("android.content.ComponentName"), long.class, int.class).invoke(pm, cn, 0L, 0);
+            } catch (Throwable ta) { System.out.println("SystemServerProbe: Launcher3 getActivityInfo FAIL " + ta); }
+            if (actInfo == null) {
+                android.content.pm.ActivityInfo ai2 = new android.content.pm.ActivityInfo();
+                ai2.packageName = "com.android.launcher3";
+                ai2.name = actName;
+                ai2.applicationInfo = (android.content.pm.ApplicationInfo) ai;
+                try { setField(ai2, "uid", 1000); } catch (Throwable ig) {}
+                ai2.enabled = true;
+                ai2.exported = true;
+                ai2.launchMode = 2;
+                ai2.taskAffinity = "";
+                int themeRes = 0;
+                try { themeRes = getFieldInt(ai, "theme"); } catch (Throwable ig) {}
+                ai2.theme = themeRes != 0 ? themeRes : 0x7f14001b;
+                ai2.flags = android.content.pm.ActivityInfo.FLAG_HARDWARE_ACCELERATED;
+                ai2.screenOrientation = -1;
+                ai2.configChanges = 0xff3;
+                ai2.softInputMode = 0x20;
+                try { setField(ai2, "resizeableActivity", true); } catch (Throwable ig) {}
+                actInfo = ai2;
+                System.out.println("SystemServerProbe: Launcher3 constructed ActivityInfo theme=0x" + Integer.toHexString(ai2.theme));
+            }
+            System.out.println("SystemServerProbe: Launcher3 actInfo=" + actInfo);
+            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_MAIN);
+            intent.addCategory(android.content.Intent.CATEGORY_HOME);
+            intent.setClassName("com.android.launcher3", actName);
+            Class<?> actCls = lcl.loadClass(actName);
+            System.out.println("SystemServerProbe: Launcher3 activity class=" + actCls + " info=" + actInfo);
+            android.content.Context appCtx = (android.content.Context) app;
+            android.os.IBinder token = new android.os.Binder();
+            gLauncherToken = token;
+            Object activity = null;
+            try {
+                java.lang.reflect.Method newAct = findMethodRecursive(inst.getClass(), "newActivity", Class.class, android.content.Context.class, android.os.IBinder.class, android.app.Application.class, android.content.Intent.class, android.content.pm.ActivityInfo.class, CharSequence.class, android.app.Activity.class, String.class, Object.class);
+                System.out.println("SystemServerProbe: Launcher3 newActivity method=" + newAct);
+                if (newAct != null && actInfo != null) {
+                    activity = newAct.invoke(inst, actCls, appCtx, token, app, intent, actInfo, "Launcher3", null, null, null);
+                }
+            } catch (Throwable tn) {
+                Throwable c = tn instanceof java.lang.reflect.InvocationTargetException && tn.getCause() != null ? tn.getCause() : tn;
+                System.out.println("SystemServerProbe: Launcher3 Instrumentation.newActivity FAIL " + c);
+                c.printStackTrace(System.out);
+            }
+            System.out.println("SystemServerProbe: Launcher3 activity=" + activity + " cls=" + (activity == null ? null : activity.getClass().getName()));
+            if (activity == null) return;
+            gLauncherActivity = activity;
+            // The PackageManager ActivityInfo we get back has theme=0 (application theme
+            // inheritance is not resolved for this synthetic activity launch), so the
+            // activity falls back to Theme.DeviceDefault.System without launcher attrs.
+            // Apply the manifest <application android:theme> AppTheme explicitly.
+            try {
+                int lTheme = getFieldInt(actInfo, "theme");
+                if (lTheme == 0) lTheme = 0x7f14001b;
+                activity.getClass().getMethod("setTheme", int.class).invoke(activity, Integer.valueOf(lTheme));
+                System.out.println("SystemServerProbe: Launcher3 applied theme 0x" + Integer.toHexString(lTheme));
+            } catch (Throwable tt) { System.out.println("SystemServerProbe: Launcher3 setTheme FAIL " + tt); }
+            try { diagUserUnlocked(activity); } catch (Throwable td) { System.out.println("SystemServerProbe: diagUserUnlocked FAIL " + td); }
+            // onCreate via Instrumentation.callActivityOnCreate
+            try {
+                java.lang.reflect.Method callCreate = findMethodRecursive(inst.getClass(), "callActivityOnCreate", android.app.Activity.class, android.os.Bundle.class);
+                if (callCreate != null) callCreate.invoke(inst, activity, null);
+                else { java.lang.reflect.Method oc = findMethodRecursive(activity.getClass(), "onCreate", android.os.Bundle.class); oc.invoke(activity, (Object) null); }
+            } catch (Throwable tc) {
+                Throwable c = tc instanceof java.lang.reflect.InvocationTargetException && tc.getCause() != null ? tc.getCause() : tc;
+                System.out.println("SystemServerProbe: Launcher3 onCreate FAIL " + c);
+                c.printStackTrace(System.out);
+                return;
+            }
+            System.out.println("SystemServerProbe: Launcher3 onCreate returned");
+            System.out.flush();
+            try { java.lang.reflect.Method m = findMethodRecursive(activity.getClass(), "onStart"); if (m != null) m.invoke(activity); } catch (Throwable t) { System.out.println("SystemServerProbe: Launcher3 onStart FAIL " + (t.getCause() != null ? t.getCause() : t)); }
+            try { java.lang.reflect.Method m = findMethodRecursive(activity.getClass(), "onResume"); if (m != null) m.invoke(activity); } catch (Throwable t) { System.out.println("SystemServerProbe: Launcher3 onResume FAIL " + (t.getCause() != null ? t.getCause() : t)); }
+            System.out.println("SystemServerProbe: Launcher3 lifecycle start/resume returned");
+            try {
+                android.view.Window win = ((android.app.Activity) activity).getWindow();
+                android.view.View decor = win.getDecorView();
+                gLauncherDecor = decor;
+                android.view.WindowManager wm = win.getWindowManager();
+                android.view.WindowManager.LayoutParams lp = win.getAttributes();
+                // We do not have a real ActivityRecord/WindowToken in WMS, and
+                // DisplayContent.addWindowToken cannot attach an app-type token without
+                // one (findAreaForToken returns TaskDisplayArea -> asTokens()==null).
+                // Add the launcher decor as a system overlay window (uid 1000), for
+                // which WMS creates the token/surface itself (like SystemUI windows).
+                lp.type = 2038; // TYPE_APPLICATION_OVERLAY
+                lp.token = null;
+                lp.setTitle("Launcher3");
+                System.out.println("SystemServerProbe: Launcher3 window lp type=" + lp.type + " token=" + lp.token + " decor=" + decor + " wm=" + wm + " title=" + lp.getTitle());
+                decor.setVisibility(android.view.View.VISIBLE);
+                wm.addView(decor, lp);
+                System.out.println("SystemServerProbe: Launcher3 window addView returned");
+                try {
+                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                        () -> repairLauncherWindowVisibility(), 1500L);
+                } catch (Throwable tr) { System.out.println("SystemServerProbe: Launcher3 repair schedule FAIL " + tr); }
+                try { java.lang.reflect.Method m = findMethodRecursive(activity.getClass(), "onWindowFocusChanged"); if (m != null) m.invoke(activity, true); } catch (Throwable ig) {}
+            } catch (Throwable tw) {
+                Throwable c = tw instanceof java.lang.reflect.InvocationTargetException && tw.getCause() != null ? tw.getCause() : tw;
+                System.out.println("SystemServerProbe: Launcher3 window addView FAIL " + c);
+                c.printStackTrace(System.out);
+            }
+            System.out.println("SystemServerProbe: Launcher3 in-process startup finished");
+            System.out.flush();
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: Launcher3 startup FAIL " + c);
+            c.printStackTrace(System.out);
+            System.out.flush();
+        }
+    }
     static void scheduleWindowDiag() {
         try {
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -712,6 +1060,7 @@ public class SystemServerProbe {
     static android.graphics.Bitmap gMirrorBitmap;
     static android.graphics.Canvas gMirrorCanvas;
     static int[] gMirrorPixels;
+    static long gLauncherAlphaLogNs = 0L;
     static int gMirrorFrameSeq;
     static int gMirrorFrames;
     static long gMirrorLastLogNs;
@@ -947,6 +1296,7 @@ public class SystemServerProbe {
 
     static int mirrorZ(String title) {
         if (title.contains("ShellDropTarget")) return 0;
+        if (title.toLowerCase().contains("launcher3")) return 5;
         if (title.contains("ScreenDecorOverlayBottom")) return 10;
         if (title.contains("ScreenDecorOverlay")) return 11;
         if (title.contains("NotificationShade")) return 20;
@@ -1172,6 +1522,21 @@ public class SystemServerProbe {
             base.bmp.copyPixelsToBuffer(gMirrorPixelsDirect);
             gMirrorPixelsDirectInt.position(0);
             gMirrorPixelsDirectInt.get(gMirrorPixels, 0, MIRROR_W * MIRROR_H);
+            if (base.title.contains("Launcher3")) {
+                long nowA = System.nanoTime();
+                if (nowA - gLauncherAlphaLogNs >= 2000000000L) {
+                    gLauncherAlphaLogNs = nowA;
+                    int a0 = 0, a255 = 0, aOther = 0, rgbNonZero = 0;
+                    for (int pi = 0; pi < MIRROR_W * MIRROR_H; pi += 17) {
+                        int px = gMirrorPixels[pi];
+                        int al = px >>> 24;
+                        if (al == 0) a0++; else if (al == 255) a255++; else aOther++;
+                        if ((px & 0x00FFFFFF) != 0) rgbNonZero++;
+                    }
+                    System.out.println("SystemServerProbe: Launcher3 base alpha sample a0=" + a0 + " a255=" + a255 + " aOther=" + aOther + " rgbNonZero=" + rgbNonZero);
+                    System.out.flush();
+                }
+            }
             drawn++;
             for (int wi = baseIdx + 1; wi < slot.wins.size(); wi++) {
                 MirrorPcWindow win = slot.wins.get(wi);
@@ -2015,9 +2380,12 @@ public class SystemServerProbe {
     static android.view.View chooseHostInputTarget(int x, int y) {
         android.view.View shade = mirrorFindRootView("NotificationShade");
         android.view.View status = mirrorFindRootView("StatusBar");
+        android.view.View launcher = mirrorFindRootView("Launcher3");
+        if (launcher == null) launcher = mirrorFindRootView("launcher3");
         if (shade != null && mirrorWindowVisible("NotificationShade")) return shade;
         int sbH = status == null ? 84 : status.getHeight();
         if (status != null && y >= 0 && y < sbH) return status;
+        if (launcher != null) return launcher;
         // Fallback to the shade root so a bottom swipe can open the shade even
         // while its WMS surface is hidden (SystemUI handles the gesture).
         if (shade != null) return shade;
@@ -2687,6 +3055,91 @@ public class SystemServerProbe {
         System.out.println("SystemServerProbe: local dual proxy " + ifaceName + " -> " + proxy);
         return (IBinder) proxy;
     }
+    static void markUserUnlocked(IBinder userBinder) {
+        try {
+            java.lang.reflect.Field usF = findFieldRecursive(userBinder, "mUserStates");
+            if (usF == null) { System.out.println("SystemServerProbe: markUserUnlocked mUserStates not found on " + userBinder.getClass().getName()); return; }
+            usF.setAccessible(true);
+            Object watcher = usF.get(userBinder);
+            if (watcher == null) { System.out.println("SystemServerProbe: markUserUnlocked mUserStates null"); return; }
+            System.out.println("SystemServerProbe: markUserUnlocked watcher=" + watcher.getClass().getName());
+            // WatchedUserStates.put(int userHandle, int state) updates SparseIntArray and invalidates UserManager caches.
+            java.lang.reflect.Method put = null;
+            for (java.lang.reflect.Method mm : watcher.getClass().getDeclaredMethods()) {
+                if (mm.getName().equals("put") && mm.getParameterCount() == 2 && mm.getParameterTypes()[0] == int.class && mm.getParameterTypes()[1] == int.class) { put = mm; break; }
+            }
+            if (put != null) {
+                put.setAccessible(true);
+                put.invoke(watcher, Integer.valueOf(0), Integer.valueOf(3));
+                System.out.println("SystemServerProbe: markUserUnlocked user0 state -> 3 via WatchedUserStates.put");
+            } else {
+                java.lang.reflect.Field stF = findFieldRecursive(watcher, "states");
+                if (stF == null) { System.out.println("SystemServerProbe: markUserUnlocked states field missing"); return; }
+                stF.setAccessible(true);
+                Object sp = stF.get(watcher);
+                System.out.println("SystemServerProbe: markUserUnlocked states=" + sp);
+                if (sp instanceof android.util.SparseIntArray) {
+                    ((android.util.SparseIntArray) sp).put(0, 3);
+                    System.out.println("SystemServerProbe: markUserUnlocked user0 SparseIntArray -> 3");
+                }
+            }
+            // Invalidate the IpcDataCache-backed UserManagerCache entries, otherwise
+            // UserManager.isUserUnlocked()/isUserUnlockingOrUnlocked() keep the old false value.
+            try {
+                Class<?> umc = Class.forName("android.os.UserManagerCache");
+                for (String mn : new String[]{"invalidateUserUnlocked", "invalidateUserUnlockingOrUnlocked"}) {
+                    try {
+                        java.lang.reflect.Method inv = umc.getDeclaredMethod(mn);
+                        inv.setAccessible(true);
+                        inv.invoke(null);
+                        System.out.println("SystemServerProbe: markUserUnlocked " + mn + " OK");
+                    } catch (Throwable t3) { System.out.println("SystemServerProbe: markUserUnlocked " + mn + " FAIL " + t3); }
+                }
+            } catch (Throwable t2) { System.out.println("SystemServerProbe: markUserUnlocked UserManagerCache FAIL " + t2); }
+            System.out.flush();
+        } catch (Throwable t) { System.out.println("SystemServerProbe: markUserUnlocked FAIL " + t); t.printStackTrace(System.out); }
+    }
+    static IBinder wrapUserService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.os.UserManager").getClassLoader();
+            Class<?> iface = Class.forName("android.os.IUserManager", true, cl);
+            Class<?> stub = Class.forName("android.os.IUserManager$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{IBinder.class, iface}, (p, m, a) -> {
+                if (m.getDeclaringClass() == IBinder.class) {
+                    String mn = m.getName();
+                    if (mn.equals("queryLocalInterface")) return (a != null && a.length == 1 && desc.equals(a[0])) ? p : null;
+                    if (mn.equals("getInterfaceDescriptor")) return desc;
+                    if (mn.equals("isBinderAlive") || mn.equals("pingBinder")) return Boolean.TRUE;
+                    if (mn.equals("linkToDeath") || mn.equals("unlinkToDeath")) return null;
+                    if (mn.equals("transact")) return Boolean.FALSE;
+                    if (mn.equals("getExtension")) return null;
+                    return null;
+                }
+                String name = m.getName();
+                if (name.equals("isUserUnlockingOrUnlocked") || name.equals("isUserUnlocked") || name.equals("isUserRunning")) {
+                    int uid = (a != null && a.length >= 1 && a[0] instanceof Integer) ? ((Integer) a[0]).intValue() : 0;
+                    if (uid == 0) return Boolean.TRUE;
+                }
+                if (name.equals("asBinder")) return holder[0];
+                try {
+                    return m.invoke(real, a);
+                } catch (java.lang.reflect.InvocationTargetException ite) {
+                    throw ite.getCause();
+                }
+            });
+            holder[0] = proxy;
+            System.out.println("SystemServerProbe: wrapped user service (user0 unlocking/unlocked/running -> true)");
+            System.out.flush();
+            return (IBinder) proxy;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: wrap user FAIL " + t);
+            t.printStackTrace(System.out);
+            return realBinder;
+        }
+    }
     static IBinder wrapPackageService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.content.pm.PackageManager").getClassLoader();
@@ -2695,8 +3148,21 @@ public class SystemServerProbe {
             String desc = (String) stub.getField("DESCRIPTOR").get(null);
             Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
             final Object[] holder = new Object[1];
-            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{IBinder.class, iface}, (p, m, a) -> {
                 String name = m.getName();
+                if (m.getDeclaringClass() == IBinder.class) {
+                    if (name.equals("queryLocalInterface")) {
+                        if (a != null && a.length == 1 && desc.equals(a[0])) return p;
+                        return null;
+                    }
+                    if (name.equals("getInterfaceDescriptor")) return desc;
+                    if (name.equals("isBinderAlive") || name.equals("pingBinder")) return Boolean.TRUE;
+                    if (name.equals("linkToDeath") || name.equals("unlinkToDeath")) return null;
+                    if (name.equals("transact")) return Boolean.FALSE;
+                    if (name.equals("getExtension")) return null;
+                    if (name.equals("dump") || name.equals("dumpAsync")) return null;
+                    return null;
+                }
                 if (name.equals("getPackagesForUid") && a != null && a.length == 1 && a[0] instanceof Integer) {
                     int uid = ((Integer) a[0]).intValue();
                     String[] base;
@@ -2706,11 +3172,12 @@ public class SystemServerProbe {
                         java.util.ArrayList<String> list = new java.util.ArrayList<>();
                         if (base != null) for (String s : base) list.add(s);
                         if (!list.contains("com.android.systemui")) list.add("com.android.systemui");
+                        if (!list.contains("com.android.launcher3")) list.add("com.android.launcher3");
                         return list.toArray(new String[0]);
                     }
                     return base;
                 }
-                if (name.equals("getPackageUid") && a != null && a.length >= 1 && "com.android.systemui".equals(a[0])) {
+                if (name.equals("getPackageUid") && a != null && a.length >= 1 && ("com.android.systemui".equals(a[0]) || "com.android.launcher3".equals(a[0]))) {
                     return Integer.valueOf(1000);
                 }
                 if (name.equals("asBinder")) return holder[0];
@@ -2720,11 +3187,10 @@ public class SystemServerProbe {
                     throw ite.getCause();
                 }
             });
-            IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
-            holder[0] = wrapper;
-            System.out.println("SystemServerProbe: wrapped package service (systemui uid 1000 view)");
+            holder[0] = proxy;
+            System.out.println("SystemServerProbe: wrapped package service (dual IBinder+IPackageManager, systemui/launcher3 uid 1000 view)");
             System.out.flush();
-            return wrapper;
+            return (IBinder) proxy;
         } catch (Throwable t) {
             System.out.println("SystemServerProbe: wrap package FAIL " + t);
             t.printStackTrace(System.out);
@@ -3073,6 +3539,7 @@ public class SystemServerProbe {
                 IBinder b = realB;
                 if (key.equals("activity")) gRealActivity = realB;
                 if (key.equals("appops")) b = wrapAppOpsService(b);
+                if (key.equals("user")) { markUserUnlocked(realB); }
                 if (key.equals("activity")) b = wrapActivityService(b);
                 if (key.equals("media_projection")) b = wrapMediaProjectionService(b);
                 if (key.equals("accessibility")) b = wrapAccessibilityService(b);
@@ -3564,6 +4031,22 @@ public class SystemServerProbe {
         }
         startAlarmMonitor();
         startBootCompleter();
+        try {
+            // SystemServer in-process did not go through ActivityThread.systemMain(), so
+            // ActivityThread.sMainThreadHandler is null. SharedPreferences commit listeners
+            // (LauncherPrefs/ModelDbController on launcher-loader) dereference it.
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Field hf = atCls.getDeclaredField("sMainThreadHandler");
+            hf.setAccessible(true);
+            if (hf.get(null) == null) {
+                hf.set(null, new android.os.Handler(android.os.Looper.getMainLooper()));
+                System.out.println("SystemServerProbe: installed ActivityThread.sMainThreadHandler");
+            } else {
+                System.out.println("SystemServerProbe: ActivityThread.sMainThreadHandler already set");
+            }
+        } catch (Throwable th) {
+            System.out.println("SystemServerProbe: install ActivityThread.sMainThreadHandler FAIL " + th);
+        }
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
         Class<?> ss = Class.forName("com.android.server.SystemServer");
