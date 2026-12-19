@@ -8,6 +8,32 @@ public class SystemServerProbe {
     static Map<String, IBinder> gLocal;
     static IBinder gRealActivity;
     static Object gDms;
+    static void setSyntheticProcessIdentity(String processName,
+            android.content.pm.ApplicationInfo appInfo, Object loadedApk) {
+        try {
+            Class<?> threadClass = Class.forName("android.app.ActivityThread");
+            Object thread = threadClass.getMethod("currentActivityThread").invoke(null);
+            if (thread == null) return;
+            java.lang.reflect.Field boundField = findFieldRecursive(thread, "mBoundApplication");
+            if (boundField == null) return;
+            boundField.setAccessible(true);
+            Object bound = boundField.get(thread);
+            if (bound == null) {
+                Class<?> dataClass = Class.forName("android.app.ActivityThread$AppBindData");
+                java.lang.reflect.Constructor<?> ctor = dataClass.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                bound = ctor.newInstance();
+                boundField.set(thread, bound);
+            }
+            setField(bound, "processName", processName);
+            if (appInfo != null) setField(bound, "appInfo", appInfo);
+            if (loadedApk != null) setField(bound, "info", loadedApk);
+            System.out.println("SystemServerProbe: synthetic process identity=" + processName
+                    + " appInfo=" + (appInfo == null ? "null" : appInfo.packageName));
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: synthetic process identity setup FAIL " + t);
+        }
+    }
     static void ensureFrameworkApplication() {
         try {
             Class<?> threadClass = Class.forName("android.app.ActivityThread");
@@ -21,9 +47,17 @@ public class SystemServerProbe {
             java.lang.reflect.Method attach = android.app.Application.class.getDeclaredMethod("attach", android.content.Context.class);
             attach.setAccessible(true);
             attach.invoke(application, systemContext);
+            setSyntheticProcessIdentity("android", systemContext.getApplicationInfo(), null);
             java.lang.reflect.Field initial = threadClass.getDeclaredField("mInitialApplication");
             initial.setAccessible(true);
             initial.set(thread, application);
+            // currentApplication() reads the static field on Android 16; setting only
+            // mInitialApplication leaves DeviceConfig/Settings callbacks seeing null.
+            try {
+                java.lang.reflect.Field current = threadClass.getDeclaredField("sCurrentApplication");
+                current.setAccessible(true);
+                if (current.get(null) == null) current.set(null, application);
+            } catch (NoSuchFieldException ignored) {}
             try {
                 java.lang.reflect.Field all = threadClass.getDeclaredField("mAllApplications");
                 all.setAccessible(true);
@@ -37,19 +71,32 @@ public class SystemServerProbe {
     static void scheduleFrameworkApplicationFixer() {
         Thread fixer = new Thread(() -> {
             try {
-                for (int i = 0; i < 2000; i++) {
+                for (int i = 0; i < 36000; i++) {
                     android.os.Looper main = android.os.Looper.getMainLooper();
                     Class<?> threadClass = Class.forName("android.app.ActivityThread");
                     Object thread = threadClass.getMethod("currentActivityThread").invoke(null);
                     if (main != null && thread != null) {
+                        try {
+                            java.lang.reflect.Field handler = threadClass.getDeclaredField("sMainThreadHandler");
+                            handler.setAccessible(true);
+                            if (handler.get(null) == null)
+                                handler.set(null, new android.os.Handler(main));
+                        } catch (Throwable ignored) {}
                         android.content.Context systemContext = (android.content.Context)
                                 threadClass.getMethod("getSystemContext").invoke(thread);
                         if (systemContext != null) {
                             ensureFrameworkApplication();
-                            if (threadClass.getMethod("currentApplication").invoke(null) != null) return;
+                            Object current = threadClass.getMethod("currentApplication").invoke(null);
+                            if (current != null) {
+                                Thread.sleep(100L);
+                                continue;
+                            }
                         }
                     }
-                    Thread.sleep(5L);
+                    // SystemServer startup and in-process guest Activity transitions can clear
+                    // ActivityThread's static Application pointer. Reassert the framework app
+                    // before asynchronous SystemUI/DeviceConfig callbacks observe a null.
+                    Thread.sleep(25L);
                 }
                 System.out.println("SystemServerProbe: framework Application fixer timed out");
             } catch (Throwable t) { System.out.println("SystemServerProbe: schedule framework Application fixer FAIL " + t); }
@@ -66,6 +113,7 @@ public class SystemServerProbe {
     static volatile String gGpuAppliedRect = "";
     static volatile boolean gGpuReceiverRegistered;
     static Object gGpuReceiverKeep;            // strong ref: AMS only holds the IBinder, GC here would unregister it
+    static volatile IBinder gHostApplicationThreadBinder;
     static java.io.File gpuStateFile(String name) {
         String data = System.getenv("ANDROID_DATA");
         if (data == null || data.isEmpty()) data = "/data/user/0/dev.silver.shell/files";
@@ -74,6 +122,13 @@ public class SystemServerProbe {
     public static class GpuBridgeReceiver extends android.content.IIntentReceiver.Stub {
         @Override public void performReceive(android.content.Intent intent, int resultCode, String data, android.os.Bundle extras, boolean ordered, boolean sticky, int sendingUser) {
             try {
+                try {
+                    Object binder = android.content.Intent.class.getMethod("getIBinderExtra", String.class).invoke(intent, "appThread");
+                    if (binder instanceof IBinder) {
+                        gHostApplicationThreadBinder = (IBinder) binder;
+                        System.out.println("SystemServerProbe: host ApplicationThread binder received for AMS-backed guest services");
+                    }
+                } catch (Throwable t) { System.out.println("SystemServerProbe: GPU-bridge appThread read FAIL " + t); }
                 android.os.Parcelable sc = intent.getParcelableExtra("sc");
                 if (!(sc instanceof android.view.SurfaceControl)) { System.out.println("SystemServerProbe: GPU-bridge reply without SurfaceControl " + intent); return; }
                 if (intent.getBooleanExtra("gone", false)) { gGpuContainer = null; gGpuDirect = false; gpuStateFile("gpu-active").delete(); gMirrorForced = true; return; }
@@ -90,6 +145,59 @@ public class SystemServerProbe {
             if (b == null) return null;
             return Class.forName("android.app.IActivityManager$Stub").getMethod("asInterface", android.os.IBinder.class).invoke(null, b);
         } catch (Throwable t) { System.out.println("SystemServerProbe: GPU-bridge host AMS FAIL " + t); return null; }
+    }
+    static final java.util.Set<IBinder> gHostWebViewConnections =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<IBinder, Boolean>());
+    static boolean isGuestWebViewRendererBind(String method, Object[] args) {
+        if (!("bindServiceInstance".equals(method) || "bindIsolatedService".equals(method))
+                || gGuestPkg == null || gGuestPkg.isEmpty() || args == null) return false;
+        for (Object arg : args) {
+            if (!(arg instanceof android.content.Intent)) continue;
+            android.content.ComponentName component = ((android.content.Intent) arg).getComponent();
+            if (component == null) return false;
+            String pkg = component.getPackageName();
+            String cls = component.getClassName();
+            return ("com.android.webview".equals(pkg) || "com.google.android.webview".equals(pkg))
+                    && cls.contains("SandboxedProcessService");
+        }
+        return false;
+    }
+    static Object bindGuestWebViewRendererOnHost(java.lang.reflect.Method method, Object[] args) throws Throwable {
+        Object hostIam = hostActivityManager();
+        if (hostIam == null) throw new IllegalStateException("host ActivityManager unavailable");
+        Object[] hostArgs = args.clone();
+        Class<?>[] types = method.getParameterTypes();
+        IBinder connection = null;
+        for (int i = 0; i < types.length; i++) {
+            String type = types[i].getName();
+            if ("android.app.IApplicationThread".equals(type)) {
+                IBinder appThreadBinder = gHostApplicationThreadBinder;
+                if (appThreadBinder == null) throw new IllegalStateException("host ApplicationThread binder not received yet");
+                Class<?> stub = Class.forName("android.app.IApplicationThread$Stub");
+                hostArgs[i] = stub.getMethod("asInterface", IBinder.class).invoke(null, appThreadBinder);
+            }
+            else if ("android.os.IBinder".equals(type)) hostArgs[i] = null; // guest Activity token is not known to host AMS
+            else if ("android.app.IServiceConnection".equals(type) && hostArgs[i] instanceof android.os.IInterface)
+                connection = ((android.os.IInterface) hostArgs[i]).asBinder();
+            else if (types[i] == String.class && gGuestPkg.equals(hostArgs[i])) hostArgs[i] = "dev.silver.shell";
+        }
+        if (connection == null) throw new IllegalStateException("WebView bind has no IServiceConnection");
+        try {
+            Object result = method.invoke(hostIam, hostArgs);
+            if (result instanceof Number && ((Number) result).intValue() > 0) {
+                gHostWebViewConnections.add(connection);
+                System.out.println("SystemServerProbe: WebView renderer bound through host AMS guest="
+                        + gGuestPkg + " result=" + result + " service=" + hostArgs[2]);
+            } else {
+                System.out.println("SystemServerProbe: WebView renderer host bind returned " + result
+                        + " guest=" + gGuestPkg + " service=" + hostArgs[2]);
+            }
+            return result;
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            System.out.println("SystemServerProbe: WebView renderer host bind FAIL " + cause);
+            throw cause;
+        }
     }
     static long gGpuRequestNs;
     // Ask the host app for its container layer: broadcast carries our receiver binder; the host replies on it.
@@ -2336,7 +2444,10 @@ public class SystemServerProbe {
         try { setField(appInfo, "deviceProtectedDataDir", appData.getAbsolutePath()); } catch (Throwable ignored) {}
         Object[] cached = gGuestApps.get(packageName);
         if (cached != null && cached.length >= 2 && cached[0] != null && cached[1] instanceof android.app.Application)
+        {
+            setSyntheticProcessIdentity(packageName, appInfo, cached[0]);
             return new Object[]{cached[0], cached[1], appInfo};
+        }
         String apkPath = appInfo.sourceDir;
         if (apkPath == null || apkPath.isEmpty()) throw new IllegalStateException("No guest APK for " + packageName);
         Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -2345,6 +2456,7 @@ public class SystemServerProbe {
         Object compat = compatCls.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
         Object loadedApk = atCls.getMethod("getPackageInfoNoCheck", android.content.pm.ApplicationInfo.class, compatCls)
                 .invoke(at, appInfo, compat);
+        setSyntheticProcessIdentity(packageName, appInfo, loadedApk);
         ClassLoader appCl = new SuiClassLoader(apkPath, ClassLoader.getSystemClassLoader());
         java.lang.reflect.Field clF = findFieldRecursive(loadedApk, "mClassLoader");
         if (clF != null) { clF.setAccessible(true); clF.set(loadedApk, appCl); }
@@ -6913,6 +7025,22 @@ public class SystemServerProbe {
             return lp;
         } catch (Throwable t) { System.out.println("SystemServerProbe: fake LinkProperties FAIL " + t); return null; }
     }
+    static Object fakeNetworkInfo(boolean connected) {
+        try {
+            Class<?> type = Class.forName("android.net.NetworkInfo");
+            Object info = type.getConstructor(int.class, int.class, String.class, String.class)
+                    .newInstance(Integer.valueOf(1), Integer.valueOf(0), "WIFI", "");
+            type.getMethod("setIsAvailable", boolean.class).invoke(info, Boolean.valueOf(connected));
+            Class<?> detailed = Class.forName("android.net.NetworkInfo$DetailedState");
+            Object state = detailed.getField(connected ? "CONNECTED" : "DISCONNECTED").get(null);
+            type.getMethod("setDetailedState", detailed, String.class, String.class)
+                    .invoke(info, state, null, connected ? "SilverAPK host network" : null);
+            return info;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: fake NetworkInfo FAIL " + t);
+            return null;
+        }
+    }
     static volatile int gConnectivityLogs = 0;
     // Guest ConnectivityService has no real network (fake netd), so apps/WebView see "offline".
     // Report a validated Wi-Fi network when the host internet toggle is on (raw sockets/DNS work then).
@@ -6949,10 +7077,22 @@ public class SystemServerProbe {
                 if (n.equals("getLinkProperties")) {
                     return online ? fakeLinkProperties() : null;
                 }
+                if (n.equals("getNetworkInfo") || n.equals("getNetworkInfoForUid")) {
+                    int type = -1;
+                    if (a != null) for (Object arg : a)
+                        if (arg instanceof Integer) { type = ((Integer) arg).intValue(); break; }
+                    return type == 1 ? fakeNetworkInfo(online) : null;
+                }
+                if (n.equals("getAllNetworkInfo")) {
+                    Class<?> networkInfo = Class.forName("android.net.NetworkInfo");
+                    Object wifi = fakeNetworkInfo(online);
+                    Object values = java.lang.reflect.Array.newInstance(networkInfo, wifi == null ? 0 : 1);
+                    if (wifi != null) java.lang.reflect.Array.set(values, 0, wifi);
+                    return values;
+                }
                 if (n.equals("isActiveNetworkMetered")) return Boolean.FALSE;
                 if (n.equals("getRestrictBackgroundStatus")) return Integer.valueOf(1);
                 if (n.equals("checkIfNetworkAvailableForUid")) return Boolean.valueOf(online);
-                if (n.equals("getNetworkInfo") || n.equals("getNetworkInfoForUid")) return null;
                 try { return m.invoke(real, a); }
                 catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
                 catch (Throwable t) { return null; }
@@ -7096,11 +7236,33 @@ public class SystemServerProbe {
                 String name = m.getName();
                 if (name.equals("shouldHideSilentStatusIcons") || name.equals("getPrivateNotificationsAllowed")) return Boolean.FALSE;
                 if (name.equals("asBinder")) return holder[0];
+                Object[] callArgs = a;
+                int previousUid = -1;
+                boolean systemGuestNotification = false;
+                if (a != null && calledFromGuestApk() && gGuestPkg != null && !gGuestPkg.isEmpty()) {
+                    callArgs = a.clone();
+                    for (int i = 0; i < callArgs.length; i++) {
+                        if (gGuestPkg.equals(callArgs[i])) {
+                            // Guest APKs execute inside app_process and are not registered with
+                            // the real PackageManagerService backing NotificationManagerService.
+                            // Attribute their notification to the existing system package so the
+                            // framework can validate it; preserve channel, payload, and user.
+                            callArgs[i] = "android";
+                            systemGuestNotification = true;
+                        }
+                    }
+                }
+                if (systemGuestNotification) {
+                    previousUid = android.os.Binder.getCallingUid();
+                    VirtualUid.setUid(1000);
+                }
                 try {
-                    return m.invoke(real, a);
+                    return m.invoke(real, callArgs);
                 } catch (java.lang.reflect.InvocationTargetException ite) {
                     Throwable c = ite.getCause();
                     String msg = c == null ? "" : String.valueOf(c.getMessage());
+                    if (systemGuestNotification)
+                        System.out.println("SystemServerProbe: notification " + name + " guest=" + gGuestPkg + " FAIL " + c);
                     if (c instanceof SecurityException && (msg.contains("com.android.systemui") || msg.contains("is not owned by uid") || msg.contains("does not match caller"))) {
                         Class<?> rt = m.getReturnType();
                         if (rt == void.class) return null;
@@ -7111,6 +7273,8 @@ public class SystemServerProbe {
                         return null;
                     }
                     throw c;
+                } finally {
+                    if (systemGuestNotification && previousUid >= 0) VirtualUid.setUid(previousUid);
                 }
             });
             IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
@@ -7583,10 +7747,33 @@ public class SystemServerProbe {
                     android.content.Intent serviceIntent = null;
                     if (a != null) for (Object arg : a)
                         if (arg instanceof android.content.Intent) { serviceIntent = (android.content.Intent) arg; break; }
-                    if (guestServiceComponent(serviceIntent) != null && calledFromGuestApk())
+                    if (isGuestWebViewRendererBind(name, a))
+                        return bindGuestWebViewRendererOnHost(m, a);
+                    boolean fromGuest = calledFromGuestApk();
+                    android.content.ComponentName serviceComponent = guestServiceComponent(serviceIntent);
+                    if (serviceComponent != null && fromGuest)
                         return dispatchGuestService(name, a, m.getReturnType());
                 }
                 if (name.equals("unbindService")) {
+                    IBinder hostConnection = null;
+                    Class<?>[] types = m.getParameterTypes();
+                    if (a != null) for (int i = 0; i < Math.min(a.length, types.length); i++) {
+                        if ("android.app.IServiceConnection".equals(types[i].getName())
+                                && a[i] instanceof android.os.IInterface) {
+                            hostConnection = ((android.os.IInterface) a[i]).asBinder();
+                            break;
+                        }
+                    }
+                    if (hostConnection != null && gHostWebViewConnections.remove(hostConnection)) {
+                        try {
+                            Object hostIam = hostActivityManager();
+                            Object result = m.invoke(hostIam, a);
+                            System.out.println("SystemServerProbe: WebView renderer unbound through host AMS result=" + result);
+                            return result;
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause() == null ? e : e.getCause();
+                        }
+                    }
                     Object unbound = dispatchGuestService(name, a, m.getReturnType());
                     if (unbound != null) return unbound;
                 }
@@ -7632,13 +7819,23 @@ public class SystemServerProbe {
                         }
                         System.out.println("SystemServerProbe: AMS bindServiceInstance denied msg=" + msg + " callingPackage=" + callerPackage + " argCount=" + (a == null ? 0 : a.length));
                         if (!msg.contains("calling package not owned by calling UID") || callingPackageIndex < 0) throw c;
-                        int callerUid = hostPackageUid(callerPackage);
+                        // Guest APKs are synthetic LoadedApks inside this app_process. Their
+                        // declared package is not the package that owns the real Linux UID,
+                        // so host AMS must see the actual broker app identity for an external
+                        // service bind (not an invented guest package/UID pair).
+                        boolean guestCaller = gGuestPkg != null && !gGuestPkg.isEmpty()
+                                && gGuestPkg.equals(callerPackage);
+                        String retryPackage = guestCaller ? "dev.silver.shell" : callerPackage;
+                        int callerUid = hostPackageUid(retryPackage);
                         if (callerUid >= 0) {
                             int previousUid = android.os.Binder.getCallingUid();
                             try {
+                                Object[] retryArgs = a.clone();
+                                if (guestCaller) retryArgs[callingPackageIndex] = retryPackage;
                                 VirtualUid.setUid(callerUid);
-                                System.out.println("SystemServerProbe: AMS bindServiceInstance retry package=" + callerPackage + " uid=" + callerUid);
-                                return m.invoke(real, a);
+                                System.out.println("SystemServerProbe: AMS bindServiceInstance retry package="
+                                        + callerPackage + " asHost=" + retryPackage + " uid=" + callerUid);
+                                return m.invoke(real, retryArgs);
                             } catch (java.lang.reflect.InvocationTargetException retry) {
                                 Throwable retryCause = retry.getCause();
                                 throw retryCause != null ? retryCause : retry;

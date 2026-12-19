@@ -57,12 +57,21 @@ object GpuBridge {
                     Intent::class.java.getDeclaredMethod("getIBinderExtra", String::class.java).invoke(intent, "cb") as? IBinder
                 }.getOrNull()
                 if (cb == null) { NativeRuntime.append("aosp: GPU-bridge request without binder"); return }
+                val appThread = runCatching {
+                    val atClass = Class.forName("android.app.ActivityThread")
+                    val at = atClass.getMethod("currentActivityThread").invoke(null)
+                    atClass.getDeclaredMethod("getApplicationThread").apply { isAccessible = true }
+                        .invoke(at) as? android.os.IInterface
+                }.getOrNull()?.asBinder()
                 val v = hostView.get() ?: return
                 val c = ensureContainer(v) ?: run { NativeRuntime.append("aosp: GPU-bridge host window layer not ready"); return }
                 val ok = runCatching {
                     val stub = Class.forName("android.content.IIntentReceiver\$Stub")
                     val target = stub.getMethod("asInterface", IBinder::class.java).invoke(null, cb)
                     val reply = Intent("dev.silver.shell.GPU_REPLY").putExtra("sc", c as Parcelable)
+                    if (appThread != null) Intent::class.java
+                        .getDeclaredMethod("putExtra", String::class.java, IBinder::class.java)
+                        .invoke(reply, "appThread", appThread)
                     target.javaClass.getMethod(
                         "performReceive", Intent::class.java, Int::class.javaPrimitiveType, String::class.java,
                         android.os.Bundle::class.java, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
