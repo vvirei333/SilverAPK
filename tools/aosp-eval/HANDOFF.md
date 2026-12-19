@@ -165,3 +165,16 @@ wallpaper is blitted once on the base SurfaceView (`ensureBaseWallpaper`). Devic
 - Known: guest hammers `IBiometricsFingerprint` HAL (hwservicemanager log flood, thousands/s) from the main
   thread; hwservidemanager spam is host-side. Not fixed yet.
 - Helper scripts: `/tmp/svdbg/{build.sh,g.sh,cmd.sh,threads.sh}` (`cmd.sh tree|launch|back|home|dump|...`).
+
+### Follow-up 2026-12-19 04:45–05:05 (commits 1ffc2f5, 22a4338, 0f83899)
+- Calendar fixed: `installNullSafeWrapper("notification", "android.app.INotificationManager")` at boot (null
+  `ParceledListSlice` → empty) + `NotificationManager.sService` cache cleared. Reusable for other services.
+- Biometric storm: `stopBiometricLoops()` quits Fingerprint/Face handler threads; `installHwServiceFilter()`
+  blocks `*biometrics*` lookups via the Java hwservicemanager. **The hwservicemanager flood (~2000 lines/s)
+  still continues** — the requester uses libhwbinder directly and was not identified.
+- Host → guest settings: host writes `sfs/host-settings.txt` (`table;key=value` + `config;fontScale/night`),
+  probe `applyHostSettings()` puts values into the fake settings map and `applyGuestConfiguration()` applies
+  font scale / night mode to launcher, SystemUI and guest-app resources.
+- Perf overlay shows vsync rate when nothing is drawn (drawn-frame count still in `sfs/guest-fps`).
+- Guest commands BACK / RECENTS / HOME verified via `cmd.sh` (state transitions logged); on-screen buttons
+  not clicked by hand after these changes.
