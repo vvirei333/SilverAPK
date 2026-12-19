@@ -853,7 +853,9 @@ class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Ca
             guestFpsText = runCatching { guestFpsFile.readText().trim() }.getOrDefault("")
             val df = Regex("draws=(-?\\d+)").find(guestFpsText)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
             val vf = Regex("vsyncFps=(\\d+)").find(guestFpsText)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
-            perfFps = df
+            // Drawn frames are the real load; on a static screen nothing is drawn, so show the vsync rate the
+            // guest compositor runs at instead of a misleading 0.
+            perfFps = if (df > 0.5f) df else vf
             perfFrameMs = if (vf > 0.5f) 1000f / vf else 0f
         }
         if (perfWindowStartNs == 0L) {
