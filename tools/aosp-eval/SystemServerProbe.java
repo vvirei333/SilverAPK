@@ -179,6 +179,9 @@ public class SystemServerProbe {
         if (ctl == null) return "null";
         try { return String.valueOf(findMethodRecursive(ctl.getClass(), "getLifecycleState").invoke(ctl)); } catch (Throwable t) { return "?"; }
     }
+    static String safeMapKeys(Object m) {
+        try { if (!(m instanceof java.util.Map)) return String.valueOf(m); java.util.Map<?, ?> mm = (java.util.Map<?, ?>) m; return mm.size() + ":" + mm.keySet(); } catch (Throwable t) { return "?"; }
+    }
     static Object findViewRootByTitle(String title) {
         try {
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
@@ -1411,6 +1414,7 @@ public class SystemServerProbe {
             Class<?> ipmCls = Class.forName("android.content.pm.IPackageManager");
             android.content.Intent intent = incoming != null ? new android.content.Intent(incoming) : new android.content.Intent();
             gGuestCurrentIntent = intent;
+
             android.content.ComponentName cn = intent.getComponent();
             if (cn == null && spec != null && !spec.startsWith("PKG:")) cn = android.content.ComponentName.unflattenFromString(spec);
             String pkg = cn != null ? cn.getPackageName() : (spec != null && spec.startsWith("PKG:") ? spec.substring(4) : intent.getPackage());
@@ -1585,6 +1589,15 @@ public class SystemServerProbe {
                         if (f0.getType().getName().endsWith("NotificationManagerService")) { f0.setAccessible(true); nms = f0.get(nmi); }
                     }
                     Object ph = nms == null ? null : getFieldRecursive(nms, "mPreferencesHelper");
+                    {
+                        Object smb = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "notification");
+                        Object smTarget = smb;
+                        try { for (String fn : new String[]{"mOwner", "this$0", "mService", "mInstance"}) { java.lang.reflect.Field f1 = findFieldRecursive2(smb.getClass(), fn); if (f1 != null) { f1.setAccessible(true); smTarget = f1.get(smb); break; } } } catch (Throwable ig) {}
+                        java.lang.reflect.Method gm = findMethodRecursive(ph.getClass(), "getPackagePreferencesLocked", String.class, int.class);
+                        Object r1 = gm == null ? null : gm.invoke(ph, pkg, Integer.valueOf(appInfo.uid));
+                        System.out.println("SystemServerProbe: GuestLaunch NMS diag svcBinder=" + smb + " svcCls=" + smb.getClass().getName() + " target=" + (smTarget == smb ? "same" : smTarget) + " localNms=" + nms + " prefsForApp=" + r1
+                            + " prefsKeys=" + safeMapKeys(getFieldRecursive(ph, "mPackagePreferences")));
+                    }
                     java.lang.reflect.Method mcr = ph == null ? null : findMethodRecursive(ph.getClass(), "createNotificationChannelPackage", String.class, int.class);
                     if (mcr == null && ph != null) mcr = findMethodRecursive(ph.getClass(), "getOrCreatePackagePreferencesLocked", String.class, int.class);
                     if (mcr != null) { mcr.setAccessible(true); int realUid = 0;
@@ -2210,6 +2223,8 @@ public class SystemServerProbe {
                     if (gGpuReceiverKeep != null) gpuSendRequest();
                     gpuApplyRect(false);
                     if (gGpuDirect) gpuWatchWindows();
+
+                    if (gGpuDirect && gGpuRoot != null) installNullSafeWrapper("notification", "android.app.INotificationManager");
                     ensureProvisioned();
                 } catch (Throwable ig) {}
                 h.postDelayed(this, 150L);
@@ -4892,6 +4907,50 @@ public class SystemServerProbe {
             } catch (Throwable t2) { System.out.println("SystemServerProbe: markUserUnlocked UserManagerCache FAIL " + t2); }
             System.out.flush();
         } catch (Throwable t) { System.out.println("SystemServerProbe: markUserUnlocked FAIL " + t); t.printStackTrace(System.out); }
+    }
+    // Guest services reject calls whose Binder uid does not match the package uid and return null
+    // ParceledListSlice (Calendar crashes in NotificationManager.getNotificationChannels). Wrap the
+    // registered service so null list results become empty lists.
+    static final java.util.Set<String> gNullSafeWrapped = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+    static void installNullSafeWrapper(String svcName, String ifaceName) {
+        if (!gNullSafeWrapped.add(svcName)) return;
+        try {
+            ClassLoader cl = Class.forName(ifaceName, true, ClassLoader.getSystemClassLoader()).getClassLoader();
+            Class<?> iface = Class.forName(ifaceName, true, cl);
+            Class<?> stub = Class.forName(ifaceName + "$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            IBinder realBinder = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, svcName);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{IBinder.class, iface}, (p, m, a) -> {
+                if (m.getDeclaringClass() == IBinder.class) {
+                    String mn = m.getName();
+                    if (mn.equals("queryLocalInterface")) return (a != null && a.length == 1 && desc.equals(a[0])) ? p : null;
+                    if (mn.equals("getInterfaceDescriptor")) return desc;
+                    if (mn.equals("isBinderAlive") || mn.equals("pingBinder")) return Boolean.TRUE;
+                    if (mn.equals("linkToDeath") || mn.equals("unlinkToDeath")) return null;
+                    if (mn.equals("getExtension")) return null;
+                    try { return m.invoke(realBinder, a); } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                }
+                try {
+                    Object r = m.invoke(real, a);
+                    if (r == null && m.getReturnType() == Class.forName("android.content.pm.ParceledListSlice", true, cl)) {
+                        Class<?> pls = m.getReturnType();
+                        try { r = pls.getConstructor(java.util.List.class).newInstance(java.util.Collections.emptyList()); }
+                        catch (Throwable ig) { r = pls.getConstructor(java.util.List.class).newInstance(new java.util.ArrayList<>()); }
+                        System.out.println("SystemServerProbe: null-safe " + svcName + "." + m.getName() + " -> empty list");
+                    }
+                    return r;
+                } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                catch (Throwable t) { throw new java.lang.reflect.UndeclaredThrowableException(t); }
+            });
+            java.lang.reflect.Method add = Class.forName("android.os.ServiceManager").getMethod("addService", String.class, IBinder.class);
+            add.setAccessible(true);
+            add.invoke(null, svcName, proxy);
+            System.out.println("SystemServerProbe: null-safe wrapper installed for " + svcName);
+            if ("notification".equals(svcName)) {
+                try { java.lang.reflect.Field sf0 = Class.forName("android.app.NotificationManager").getDeclaredField("sService"); sf0.setAccessible(true); sf0.set(null, null); System.out.println("SystemServerProbe: NotificationManager.sService cache cleared"); } catch (Throwable ig) {}
+            }
+        } catch (Throwable t) { gNullSafeWrapped.remove(svcName); System.out.println("SystemServerProbe: null-safe wrapper " + svcName + " FAIL " + t); }
     }
     static IBinder wrapUserService(IBinder realBinder) {
         try {
