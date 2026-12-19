@@ -1594,6 +1594,41 @@ public class SystemServerProbe {
             }
         }, 400L);
     }
+    static volatile boolean gWebViewBypassTried = false;
+    // WebViewFactory refuses to run when Process.myUid() looks privileged (guest apps run with
+    // virtual uid 1000) and WebViewUpdateService refuses Binder.getCallingUid()==SYSTEM_UID.
+    // Temporarily act as the app's own uid and install the provider directly.
+    static void installWebViewBypass(int appUid) {
+        if (gWebViewBypassTried) return;
+        gWebViewBypassTried = true;
+        int prevUid = 1000;
+        try {
+            Class<?> wvf = Class.forName("android.webkit.WebViewFactory");
+            java.lang.reflect.Field spi = wvf.getDeclaredField("sProviderInstance"); spi.setAccessible(true);
+            if (spi.get(null) != null) return;
+            Class<?> wvd = Class.forName("android.webkit.WebViewDelegate");
+            java.lang.reflect.Constructor<?> ctor = wvd.getDeclaredConstructor(); ctor.setAccessible(true);
+            Object delegate = ctor.newInstance();
+            try { prevUid = android.os.Binder.getCallingUid(); } catch (Throwable ig) {}
+            int useUid = 1000; // system uid view: guest PMS package-visibility hides com.android.webview from app uids
+            VirtualUid.setUid(useUid);
+            try {
+                java.lang.reflect.Method gpc = wvf.getDeclaredMethod("getProviderClass"); gpc.setAccessible(true);
+                Class<?> providerClass = (Class<?>) gpc.invoke(null);
+                java.lang.reflect.Method create = providerClass.getMethod("create", wvd);
+                Object provider = create.invoke(null, delegate);
+                spi.set(null, provider);
+                System.out.println("SystemServerProbe: WebView provider installed bypassing privileged check uid=" + useUid + " -> " + provider);
+            } finally {
+                VirtualUid.setUid(prevUid);
+            }
+        } catch (Throwable t) {
+            gWebViewBypassTried = false;
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: WebView bypass FAIL " + c);
+            c.printStackTrace(System.out);
+        }
+    }
     static boolean launchGuestActivity(String spec, android.content.Intent incoming) {
         if (gGuestLaunchBusy) return false;
         // Launching a guest app while Launcher3's launcher-loader is still starting up races its
@@ -1725,6 +1760,8 @@ public class SystemServerProbe {
                 guestSetInitialApplication(app);
             }
             gGuestApp = app;
+            try { guestSetInitialApplication(app); } catch (Throwable ig) {}
+            if ("org.lineageos.jelly".equals(pkg) || "com.android.browser".equals(pkg) || "org.mozilla.firefox".equals(pkg)) installWebViewBypass(appInfo.uid);
             // Make sure activity info carries our modified app info / data dir
             actInfo.applicationInfo = appInfo;
             java.lang.reflect.Field instF = atCls.getDeclaredField("mInstrumentation");
@@ -5401,6 +5438,84 @@ public class SystemServerProbe {
             return realBinder;
         }
     }
+    static Object makeWebViewProviderResponse() {
+        try {
+            android.content.pm.PackageManager pm = null;
+            try {
+                Object at = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null);
+                Object sysCtx = at.getClass().getMethod("getSystemContext").invoke(at);
+                pm = ((android.content.Context) sysCtx).getPackageManager();
+            } catch (Throwable t) {
+                Object ipm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
+                pm = (android.content.pm.PackageManager) Class.forName("android.app.ApplicationPackageManager")
+                        .getConstructor(android.content.Context.class, Class.forName("android.content.pm.IPackageManager"))
+                        .newInstance(null, ipm);
+            }
+            int prevVUid = 1000;
+            try { prevVUid = android.os.Binder.getCallingUid(); } catch (Throwable ig) {}
+            android.content.pm.PackageInfo pi = null;
+            try {
+                VirtualUid.setUid(1000);
+                pi = pm.getPackageInfo("com.android.webview", 0x24c0);
+            } finally {
+                VirtualUid.setUid(prevVUid);
+            }
+            Class<?> respCls = Class.forName("android.webkit.WebViewProviderResponse");
+            try {
+                java.lang.reflect.Constructor<?> ctor = respCls.getDeclaredConstructor(android.content.pm.PackageInfo.class, int.class);
+                ctor.setAccessible(true);
+                return ctor.newInstance(pi, Integer.valueOf(0));
+            } catch (Throwable tc) {
+                java.lang.reflect.Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe"); uf.setAccessible(true);
+                Object unsafe = uf.get(null);
+                Object resp = unsafe.getClass().getMethod("allocateInstance", Class.class).invoke(unsafe, respCls);
+                respCls.getField("packageInfo").set(resp, pi);
+                respCls.getField("status").setInt(resp, 0);
+                return resp;
+            }
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: makeWebViewProviderResponse FAIL " + (t.getCause() != null ? t.getCause() : t));
+            return null;
+        }
+    }
+    static volatile Object gFakeWebViewResponse = null;
+    // Our in-process guest WebViewUpdateService refuses waitForAndGetProvider() when called from the same pid
+    // ("Cannot create a WebView from the SystemServer"). Serve the response ourselves.
+    static IBinder wrapWebViewUpdateService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.webkit.IWebViewUpdateService").getClassLoader();
+            if (cl == null) cl = ClassLoader.getSystemClassLoader();
+            Class<?> iface = Class.forName("android.webkit.IWebViewUpdateService", true, cl);
+            Class<?> stub = Class.forName("android.webkit.IWebViewUpdateService$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{IBinder.class, iface}, (p, m, a) -> {
+                if (m.getDeclaringClass() == IBinder.class) {
+                    String mn = m.getName();
+                    if (mn.equals("queryLocalInterface")) return (a != null && a.length == 1 && desc.equals(a[0])) ? p : null;
+                    if (mn.equals("getInterfaceDescriptor")) return desc;
+                    if (mn.equals("isBinderAlive") || mn.equals("pingBinder")) return Boolean.TRUE;
+                    if (mn.equals("linkToDeath") || mn.equals("unlinkToDeath")) return null;
+                    if (mn.equals("getExtension")) return null;
+                    try { return m.invoke(realBinder, a); } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                }
+                String n = m.getName();
+                if (n.equals("waitForAndGetProvider")) {
+                    Object cached = gFakeWebViewResponse;
+                    if (cached == null) {
+                        cached = makeWebViewProviderResponse();
+                        if (cached != null) gFakeWebViewResponse = cached;
+                    }
+                    System.out.println("SystemServerProbe: fake WebViewUpdateService.waitForAndGetProvider -> " + cached);
+                    return cached;
+                }
+                try { return m.invoke(real, a); } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                catch (Throwable t) { throw new java.lang.reflect.UndeclaredThrowableException(t); }
+            });
+            System.out.println("SystemServerProbe: wrapped webviewupdate service (in-process provider response)");
+            return (IBinder) proxy;
+        } catch (Throwable t) { System.out.println("SystemServerProbe: wrap webviewupdate FAIL " + t); return realBinder; }
+    }
     // Guest ClipboardService denies READ_CLIPBOARD for synthetic in-process apps (uid 1000 vs app pkg),
     // which threw inside View.onAttachedToWindow (Calculator) and aborted its first traversal
     // (window never got a surface). Serve a permissive in-memory clipboard instead.
@@ -5981,6 +6096,7 @@ public class SystemServerProbe {
                 if (key.equals("accessibility")) b = wrapAccessibilityService(b);
                 if (key.equals("notification")) b = wrapNotificationService(b);
                 if (key.equals("clipboard")) b = wrapClipboardService(b);
+                if (key.equals("webviewupdate")) b = wrapWebViewUpdateService(b);
                 if (key.equals("input")) {
                     // Install the virtual -1 keyboard device as early as possible (before the guest
                     // android.display thread tries KeyCharacterMap.load(-1) during boot).

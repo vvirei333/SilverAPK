@@ -197,3 +197,10 @@ wallpaper is blitted once on the base SurfaceView (`ensureBaseWallpaper`). Devic
 - Guest launch deferral: launchGuestActivity queues until Launcher3 model loaded (>=1.2 s after resume + LauncherModel.isModelLoaded(); 10 s fallback; 400 ms retries). Verified early launch during Launcher3 start: `GuestLaunch deferred ...` -> `deferred -> now starting` -> SUCCESS with Calculator UI visible.
 - GPU-watch: Launcher3 policy repair skipped while notification shade expanded (`isShadeExpanded()`), interval 500 ms.
 - 16-launch stress: 16/16 SUCCESS, probe alive. Non-fatal boot errors remain: EthernetServiceThread NetlinkMonitor, android.display KeyCharacterMap(-1) (early fix still ~1.1 s late), wmshell.main released Surface NPE. Non-fatal main-looper restarts: Documentsui LauncherActivity triggers handleLaunchActivity NPE in guest ATMS; Dialer/Calendar 2nd round `connection is null`.
+
+
+## 2026-12-19 06:44 — Jelly/WebView fix
+- Manifest adds `<queries>` for com.android.webview, com.google.android.webview, com.android.chrome, org.lineageos.jelly, com.android.browser (needed for host PM visibility).
+- Probe: `wrapWebViewUpdateService` (addService "webviewupdate") answers waitForAndGetProvider with PackageInfo of com.android.webview fetched under VirtualUid 1000 (flags 0x24c0 for legacy signatures); `installWebViewBypass` before Jelly/Browser/Firefox Application.onCreate creates WebView provider via WebViewFactory.getProviderClass() + create(WebViewDelegate) under VirtualUid 1000 and puts it into `WebViewFactory.sProviderInstance` (later getProvider returns it before the privileged-uid check).
+- Verified Jelly launches and renders UI at 60fps; typing URL/page load not yet tested.
+- Reflection caches etc from commit 7910cc4; probe builds after that: WebView wrapper + flags only.

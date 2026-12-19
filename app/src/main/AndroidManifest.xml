@@ -7,6 +7,14 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
+    <queries>
+        <package android:name="com.android.webview" />
+        <package android:name="com.google.android.webview" />
+        <package android:name="com.android.chrome" />
+        <package android:name="org.lineageos.jelly" />
+        <package android:name="com.android.browser" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
