@@ -68,7 +68,12 @@ val packageGuestFramework by tasks.registering(Sync::class) {
     val framework = guestRoot.resolve("system/framework")
     val services = framework.resolve("services.jar")
     val platform = framework.resolve("org.lineageos.platform.jar")
+    val guestApps = listOf("SystemUI", "Launcher3QuickStep", "Settings").map {
+        guestRoot.resolve("system/system_ext/priv-app/$it/$it.apk")
+    } + guestRoot.resolve("system/product/app/Jelly/Jelly.apk")
     into(guestAssets)
+    into("silver/guest-apps") { from(guestApps) }
+    doFirst { guestApps.forEach { require(it.isFile) { "Missing GSI application $it" } } }
     into("silver/framework") {
         from(services, platform)
         from(zipTree(services)) { include("classes2.dex", "classes3.dex") }

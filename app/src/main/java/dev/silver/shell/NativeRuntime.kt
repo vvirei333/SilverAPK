@@ -267,6 +267,26 @@ object NativeRuntime {
         if (readOnly) target.setWritable(false, false)
     }
 
+    private fun stageGuestApps(context: Context): File {
+        val version = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        val root = File(context.filesDir, "guest-apks")
+        val dir = File(root, version.toString()).apply { mkdirs() }
+        for (name in listOf("SystemUI.apk", "Launcher3QuickStep.apk", "Settings.apk", "Jelly.apk")) {
+            val target = File(dir, name)
+            if (target.isFile && !target.canWrite() && target.length() > 0) continue
+            val part = File.createTempFile(name, ".part", dir)
+            try {
+                part.outputStream().use { out ->
+                    check(part.setReadOnly())
+                    context.assets.open("$ASSET_DIR/guest-apps/$name").use { it.copyTo(out) }
+                }
+                check(part.renameTo(target)) { "Cannot publish $name" }
+            } finally { part.delete() }
+        }
+        root.listFiles()?.filter { it != dir && it.name.toLongOrNull() != null }?.forEach { it.deleteRecursively() }
+        return dir
+    }
+
     private fun stageGuestFramework(context: Context): File {
         val dir = File(context.filesDir, "guest-framework").apply { mkdirs() }
         for (name in listOf("services.jar", "classes2.dex", "classes3.dex", "org.lineageos.platform.jar")) {
@@ -309,6 +329,7 @@ object NativeRuntime {
                 stageAospFile(context, "local_bootstrap_stubs.dex", File(files, "local_bootstrap_stubs.dex"))
                 stageAospFile(context, "libsilver_aosp_stubs.so", File(files, "libsilver_aosp_stubs.so"))
                 val framework = stageGuestFramework(context)
+                val guestApps = stageGuestApps(context)
                 runCatching {
                     val display = File(files, "root/dev/display")
                     display.parentFile?.mkdirs()
@@ -357,6 +378,7 @@ object NativeRuntime {
                 env["NATIVE_LIB_DIR"] = context.applicationInfo.nativeLibraryDir
                 env["PROBE_STUB_LIB"] = File(files, "libsilver_aosp_stubs.so").absolutePath
                 env["ANDROID_DATA"] = files.absolutePath
+                env["GUEST_APKS"] = guestApps.absolutePath
                 env["CLASSPATH"] = cp
                 val started = builder.start()
                 aospProcess = started

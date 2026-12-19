@@ -47,5 +47,15 @@ the two secondary DEX files required by the helper. NativeRuntime stages them
 in private read-only files before starting app_process64 on each boot.
 
 The host still supplies ART, boot classes, APEX libraries, native services and
-system APK paths. Matching the guest payload to the host framework remains
+package metadata. Matching the guest payload to the host framework remains
 necessary. The service payload alone cannot boot an arbitrary GSI.
+
+## Guest applications
+
+The same build takes SystemUI, Launcher3QuickStep and Settings from
+`system/system_ext/priv-app` and Jelly from `system/product/app`. The app
+stages read-only copies under `files/guest-apks/<lastUpdateTime>`.
+The helper uses these paths for code and resources. Package lookup,
+activity declarations and overlay metadata still come from the running
+package manager. A device without matching package records needs a guest
+package index before it can launch these applications.

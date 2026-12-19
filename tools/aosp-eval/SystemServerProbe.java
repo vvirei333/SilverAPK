@@ -1149,6 +1149,7 @@ public class SystemServerProbe {
         }
         System.out.println("SystemServerProbe: SystemUI ai=" + ai);
         if (ai == null) throw new RuntimeException("SystemUI ApplicationInfo null");
+        ai = guestApk((android.content.pm.ApplicationInfo) ai);
         System.out.println("SystemServerProbe: SystemUI sourceDir=" + getField(ai, "sourceDir") + " dataDir=" + getField(ai, "dataDir") + " className=" + getField(ai, "className") + " uid=" + getFieldInt(ai, "uid") + " proc=" + getField(ai, "processName"));
         java.io.File suiData = new java.io.File(System.getenv("ANDROID_DATA") + "/systemui_data");
         suiData.mkdirs();
@@ -1408,6 +1409,24 @@ public class SystemServerProbe {
     }
 
     static final java.util.Map<String, Object[]> gGuestApps = new java.util.HashMap<>();
+    static android.content.pm.ApplicationInfo guestApk(android.content.pm.ApplicationInfo original) {
+        String name;
+        switch (original.packageName) {
+            case "com.android.systemui": name = "SystemUI"; break;
+            case "com.android.launcher3": name = "Launcher3QuickStep"; break;
+            case "com.android.settings": name = "Settings"; break;
+            case "org.lineageos.jelly": name = "Jelly"; break;
+            default: return original;
+        }
+        String dir = System.getenv("GUEST_APKS");
+        if (dir == null) return original;
+        java.io.File apk = new java.io.File(dir, name + ".apk");
+        if (!apk.isFile()) throw new IllegalStateException("Missing guest APK " + name);
+        android.content.pm.ApplicationInfo copy = new android.content.pm.ApplicationInfo(original);
+        copy.sourceDir = copy.publicSourceDir = apk.getAbsolutePath();
+        copy.splitSourceDirs = copy.splitPublicSourceDirs = null;
+        return copy;
+    }
     static volatile Object gGuestActivity;
     static volatile Object gGuestDecor;
     static volatile String gGuestPkg = "";
@@ -1924,6 +1943,7 @@ public class SystemServerProbe {
             }
             android.content.pm.ApplicationInfo appInfo = actInfo.applicationInfo;
             if (appInfo == null) { System.out.println("SystemServerProbe: GuestLaunch no ApplicationInfo pkg=" + pkg); return false; }
+            appInfo = guestApk(appInfo);
             if (appInfo.uid > 0 && appInfo.uid != 1000) gGuestPackageUids.put(pkg, Integer.valueOf(appInfo.uid));
             String dataRoot = System.getenv("ANDROID_DATA");
             if (dataRoot == null || dataRoot.isEmpty()) dataRoot = "/data/user/0/dev.silver.shell/files";
@@ -2623,7 +2643,7 @@ public class SystemServerProbe {
     }
     // --- guest command channel: <ANDROID_DATA>/root/sfs/guest-cmd, one line "<seq>|<cmd>|<arg>" ---
     // Used by adb test scripts (seq must grow between commands; e.g. epoch millis).
-    static long gGuestCmdLastSeq = -1;
+    static long gGuestCmdLastSeq = System.currentTimeMillis();
     static long gSlowPollLast = 0;
     static java.io.File guestCmdFile() {
         String data = System.getenv("ANDROID_DATA");
@@ -2881,7 +2901,8 @@ public class SystemServerProbe {
             }
             System.out.println("SystemServerProbe: Launcher3 ai=" + ai);
             if (ai == null) { System.out.println("SystemServerProbe: Launcher3 ApplicationInfo null"); return; }
-            System.out.println("SystemServerProbe: Launcher3 sourceDir=" + getField(ai, "sourceDir") + " className=" + getField(ai, "className") + " uid=" + getFieldInt(ai, "uid"));
+            ai = guestApk((android.content.pm.ApplicationInfo) ai);
+        System.out.println("SystemServerProbe: Launcher3 sourceDir=" + getField(ai, "sourceDir") + " className=" + getField(ai, "className") + " uid=" + getFieldInt(ai, "uid"));
             String data = System.getenv("ANDROID_DATA");
             if (data == null || data.isEmpty()) data = "/data/user/0/dev.silver.shell/files";
             java.io.File launcherData = new java.io.File(data, "launcher_data");
@@ -2904,7 +2925,7 @@ public class SystemServerProbe {
             String suiApk = null;
             try {
                 Object sai = ipmCls.getMethod("getApplicationInfo", String.class, long.class, int.class).invoke(pm, "com.android.systemui", 0L, 0);
-                if (sai != null) suiApk = (String) getField(sai, "sourceDir");
+                if (sai != null) suiApk = guestApk((android.content.pm.ApplicationInfo) sai).sourceDir;
             } catch (Throwable ig) {}
             ClassLoader parent = sysCl;
             try {
