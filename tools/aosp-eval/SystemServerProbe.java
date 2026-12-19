@@ -8,6 +8,55 @@ public class SystemServerProbe {
     static Map<String, IBinder> gLocal;
     static IBinder gRealActivity;
     static Object gDms;
+    static void ensureFrameworkApplication() {
+        try {
+            Class<?> threadClass = Class.forName("android.app.ActivityThread");
+            Object thread = threadClass.getMethod("currentActivityThread").invoke(null);
+            if (thread == null) return;
+            if (threadClass.getMethod("currentApplication").invoke(null) != null) return;
+            android.content.Context systemContext = (android.content.Context)
+                    threadClass.getMethod("getSystemContext").invoke(thread);
+            if (systemContext == null) return;
+            android.app.Application application = new android.app.Application();
+            java.lang.reflect.Method attach = android.app.Application.class.getDeclaredMethod("attach", android.content.Context.class);
+            attach.setAccessible(true);
+            attach.invoke(application, systemContext);
+            java.lang.reflect.Field initial = threadClass.getDeclaredField("mInitialApplication");
+            initial.setAccessible(true);
+            initial.set(thread, application);
+            try {
+                java.lang.reflect.Field all = threadClass.getDeclaredField("mAllApplications");
+                all.setAccessible(true);
+                Object value = all.get(thread);
+                if (value instanceof java.util.List && !((java.util.List) value).contains(application))
+                    ((java.util.List) value).add(application);
+            } catch (Throwable ignored) {}
+            System.out.println("SystemServerProbe: framework currentApplication attached to systemContext");
+        } catch (Throwable t) { System.out.println("SystemServerProbe: framework Application install FAIL " + t); }
+    }
+    static void scheduleFrameworkApplicationFixer() {
+        Thread fixer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 2000; i++) {
+                    android.os.Looper main = android.os.Looper.getMainLooper();
+                    Class<?> threadClass = Class.forName("android.app.ActivityThread");
+                    Object thread = threadClass.getMethod("currentActivityThread").invoke(null);
+                    if (main != null && thread != null) {
+                        android.content.Context systemContext = (android.content.Context)
+                                threadClass.getMethod("getSystemContext").invoke(thread);
+                        if (systemContext != null) {
+                            ensureFrameworkApplication();
+                            if (threadClass.getMethod("currentApplication").invoke(null) != null) return;
+                        }
+                    }
+                    Thread.sleep(5L);
+                }
+                System.out.println("SystemServerProbe: framework Application fixer timed out");
+            } catch (Throwable t) { System.out.println("SystemServerProbe: schedule framework Application fixer FAIL " + t); }
+        }, "FrameworkApplicationFixer");
+        fixer.setDaemon(true);
+        fixer.start();
+    }
     static Object gFakeLd;
     static volatile boolean gGpuDirect = false;
     static volatile boolean gMirrorForced = false;
@@ -1411,6 +1460,113 @@ public class SystemServerProbe {
 
     static final java.util.Map<String, Object[]> gGuestApps = new java.util.HashMap<>();
     static final Map<String, android.content.pm.PackageInfo> guestPackages = new HashMap<>();
+    static final Map<android.content.ComponentName, java.util.List<android.content.IntentFilter>> gGuestIntentFilters = new HashMap<>();
+    static String manifestClassName(String packageName, String name) {
+        if (name == null || name.isEmpty()) return null;
+        if (name.charAt(0) == '.') return packageName + name;
+        if (name.indexOf('.') < 0) return packageName + "." + name;
+        return name;
+    }
+    static String manifestAttr(org.xmlpull.v1.XmlPullParser parser, String name) {
+        return parser.getAttributeValue("http://schemas.android.com/apk/res/android", name);
+    }
+    static void addManifestPattern(android.content.IntentFilter filter, String value, int type,
+            boolean schemeSpecificPart) {
+        if (value == null) return;
+        try {
+            if (schemeSpecificPart) filter.addDataSchemeSpecificPart(value, type);
+            else filter.addDataPath(value, type);
+        } catch (Throwable ignored) {}
+    }
+    static android.content.IntentFilter readGuestIntentFilter(org.xmlpull.v1.XmlPullParser parser) throws Exception {
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        String priority = manifestAttr(parser, "priority");
+        if (priority != null) try { filter.setPriority(Integer.parseInt(priority)); } catch (NumberFormatException ignored) {}
+        int outerDepth = parser.getDepth();
+        int event;
+        while ((event = parser.next()) != org.xmlpull.v1.XmlPullParser.END_DOCUMENT
+                && (event != org.xmlpull.v1.XmlPullParser.END_TAG || parser.getDepth() > outerDepth)) {
+            if (event != org.xmlpull.v1.XmlPullParser.START_TAG) continue;
+            String tag = parser.getName();
+            if ("action".equals(tag)) {
+                String name = manifestAttr(parser, "name");
+                if (name != null) filter.addAction(name);
+            } else if ("category".equals(tag)) {
+                String name = manifestAttr(parser, "name");
+                if (name != null) filter.addCategory(name);
+            } else if ("data".equals(tag)) {
+                String scheme = manifestAttr(parser, "scheme");
+                if (scheme != null) filter.addDataScheme(scheme);
+                String ssp = manifestAttr(parser, "schemeSpecificPart");
+                int sspType = manifestAttr(parser, "schemeSpecificPartPattern") != null
+                        ? android.os.PatternMatcher.PATTERN_SIMPLE_GLOB
+                        : manifestAttr(parser, "schemeSpecificPartPrefix") != null
+                                ? android.os.PatternMatcher.PATTERN_PREFIX : android.os.PatternMatcher.PATTERN_LITERAL;
+                if (ssp == null) ssp = manifestAttr(parser, "schemeSpecificPartPrefix");
+                if (ssp == null) ssp = manifestAttr(parser, "schemeSpecificPartPattern");
+                addManifestPattern(filter, ssp, sspType, true);
+                String host = manifestAttr(parser, "host");
+                if (host != null) {
+                    String port = manifestAttr(parser, "port");
+                    filter.addDataAuthority(host, port);
+                }
+                String path = manifestAttr(parser, "path");
+                String prefix = manifestAttr(parser, "pathPrefix");
+                String suffix = manifestAttr(parser, "pathSuffix");
+                String pattern = manifestAttr(parser, "pathPattern");
+                String advanced = manifestAttr(parser, "pathAdvancedPattern");
+                addManifestPattern(filter, path, android.os.PatternMatcher.PATTERN_LITERAL, false);
+                addManifestPattern(filter, prefix, android.os.PatternMatcher.PATTERN_PREFIX, false);
+                addManifestPattern(filter, suffix, android.os.PatternMatcher.PATTERN_SUFFIX, false);
+                addManifestPattern(filter, pattern, android.os.PatternMatcher.PATTERN_SIMPLE_GLOB, false);
+                addManifestPattern(filter, advanced, android.os.PatternMatcher.PATTERN_ADVANCED_GLOB, false);
+                String mime = manifestAttr(parser, "mimeType");
+                if (mime != null) try { filter.addDataType(mime); } catch (android.content.IntentFilter.MalformedMimeTypeException ignored) {}
+            }
+        }
+        return filter;
+    }
+    static void indexGuestIntentFilters(android.content.pm.PackageManager pm, String apkPath, String packageName) {
+        try {
+            pm.parseAndroidManifest(new java.io.File(apkPath), parser -> {
+                try {
+                    int event = parser.getEventType();
+                    android.content.ComponentName current = null;
+                    String currentTag = null;
+                    while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                        if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
+                            String tag = parser.getName();
+                            if ("activity".equals(tag) || "activity-alias".equals(tag)
+                                    || "service".equals(tag) || "receiver".equals(tag)
+                                    || "provider".equals(tag)) {
+                                String name = parser.getAttributeValue("http://schemas.android.com/apk/res/android", "name");
+                                String className = manifestClassName(packageName, name);
+                                current = className == null ? null : new android.content.ComponentName(packageName, className);
+                                currentTag = tag;
+                            } else if ("intent-filter".equals(tag) && current != null) {
+                                android.content.IntentFilter filter = readGuestIntentFilter(parser);
+                                java.util.List<android.content.IntentFilter> filters = gGuestIntentFilters.get(current);
+                                if (filters == null) { filters = new java.util.ArrayList<>(); gGuestIntentFilters.put(current, filters); }
+                                filters.add(filter);
+                            }
+                        } else if (event == org.xmlpull.v1.XmlPullParser.END_TAG) {
+                            String tag = parser.getName();
+                            if (tag != null && tag.equals(currentTag)) { current = null; currentTag = null; }
+                        }
+                        event = parser.next();
+                    }
+                } catch (Throwable t) { throw new RuntimeException("manifest intent-filter parse failed for " + apkPath, t); }
+                return null;
+            });
+            int filterCount = 0;
+            for (Map.Entry<android.content.ComponentName, java.util.List<android.content.IntentFilter>> e : gGuestIntentFilters.entrySet())
+                if (packageName.equals(e.getKey().getPackageName())) filterCount += e.getValue().size();
+            System.out.println("GuestManifest intent-filters indexed pkg=" + packageName + " filters=" + filterCount);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+            System.out.println("GuestManifest intent-filter parse FAIL pkg=" + packageName + " :: " + c);
+        }
+    }
     static void indexGuestPackages(android.content.Context ctx) {
         String dir = System.getenv("GUEST_APKS");
         if (dir == null || !guestPackages.isEmpty()) return;
@@ -1444,6 +1600,7 @@ public class SystemServerProbe {
             pi.applicationInfo.sourceDir = pi.applicationInfo.publicSourceDir = path;
             if (guestPackages.put(pi.packageName, pi) != null)
                 throw new IllegalStateException("Duplicate guest package " + pi.packageName);
+            indexGuestIntentFilters(ctx.getPackageManager(), path, pi.packageName);
             System.out.println("GuestManifest " + pi.packageName + " activities="
                     + (pi.activities == null ? 0 : pi.activities.length)
                     + " services=" + (pi.services == null ? 0 : pi.services.length)
@@ -1640,21 +1797,120 @@ public class SystemServerProbe {
         } catch (Throwable ignored) { return original; }
     }
 
-    static Object overlayGuestResolveSlice(Object base, String componentKind) {
-        if (base == null) return null;
+    static int guestIntentFlags(Object[] args) {
+        if (args != null) for (Object arg : args) if (arg instanceof Number)
+            return ((Number) arg).intValue();
+        return 0;
+    }
+    static android.content.Intent guestResolveIntent(Object[] args) {
+        if (args != null) for (Object arg : args) {
+            if (arg instanceof android.content.Intent) return (android.content.Intent) arg;
+            if (arg instanceof android.content.Intent[] && ((android.content.Intent[]) arg).length > 0)
+                return ((android.content.Intent[]) arg)[0];
+        }
+        return null;
+    }
+    static android.content.pm.ResolveInfo makeGuestResolveInfo(android.content.ComponentName component,
+            String componentKind, android.content.IntentFilter filter, int match) throws Exception {
+        android.content.pm.ResolveInfo result = new android.content.pm.ResolveInfo();
+        if ("service".equals(componentKind)) result.serviceInfo = guestServiceInfo(component);
+        else if ("provider".equals(componentKind)) result.providerInfo = guestProviderInfo(component);
+        else result.activityInfo = "receiver".equals(componentKind)
+                    ? guestReceiverInfo(component) : guestActivityInfo(component);
+        result.filter = filter;
+        result.match = match;
+        result.priority = filter == null ? 0 : filter.getPriority();
+        result.isDefault = filter != null && filter.hasCategory(android.content.Intent.CATEGORY_DEFAULT);
+        return result;
+    }
+    static java.util.List<android.content.pm.ResolveInfo> queryGuestComponents(android.content.Intent intent,
+            String componentKind, int flags) {
+        java.util.ArrayList<android.content.pm.ResolveInfo> result = new java.util.ArrayList<>();
+        if (intent == null) return result;
+        android.content.ComponentName explicit = intent.getComponent();
+        String onlyPackage = intent.getPackage();
+        if (explicit != null) onlyPackage = explicit.getPackageName();
+        boolean defaultOnly = (flags & android.content.pm.PackageManager.MATCH_DEFAULT_ONLY) != 0;
+        String type = null;
+        try {
+            android.content.Context ctx = gLauncherActivity instanceof android.content.Context
+                    ? (android.content.Context) gLauncherActivity : null;
+            type = intent.resolveTypeIfNeeded(ctx == null ? null : ctx.getContentResolver());
+        } catch (Throwable ignored) {}
+        for (android.content.pm.PackageInfo packageInfo : guestPackages.values()) {
+            if (onlyPackage != null && !onlyPackage.equals(packageInfo.packageName)) continue;
+            Object[] components;
+            if ("service".equals(componentKind)) components = packageInfo.services;
+            else if ("provider".equals(componentKind)) components = packageInfo.providers;
+            else if ("receiver".equals(componentKind)) components = packageInfo.receivers;
+            else components = packageInfo.activities;
+            if (components == null) continue;
+            for (Object value : components) {
+                String className;
+                boolean enabled;
+                boolean exported;
+                if (value instanceof android.content.pm.ServiceInfo) {
+                    android.content.pm.ServiceInfo info = (android.content.pm.ServiceInfo) value;
+                    className = info.name; enabled = info.enabled && info.applicationInfo.enabled; exported = info.exported;
+                } else if (value instanceof android.content.pm.ProviderInfo) {
+                    android.content.pm.ProviderInfo info = (android.content.pm.ProviderInfo) value;
+                    className = info.name; enabled = info.enabled && info.applicationInfo.enabled; exported = info.exported;
+                } else if (value instanceof android.content.pm.ActivityInfo) {
+                    android.content.pm.ActivityInfo info = (android.content.pm.ActivityInfo) value;
+                    className = info.name; enabled = info.enabled && info.applicationInfo.enabled; exported = info.exported;
+                } else continue;
+                if (!enabled) continue;
+                android.content.ComponentName component = new android.content.ComponentName(packageInfo.packageName, className);
+                if (explicit != null && !explicit.equals(component)) continue;
+                boolean sameGuestPackage = packageInfo.packageName.equals(onlyPackage)
+                        || packageInfo.packageName.equals(gGuestPkg);
+                if (!exported && !sameGuestPackage) continue;
+                java.util.List<android.content.IntentFilter> filters = gGuestIntentFilters.get(component);
+                if (explicit != null) {
+                    try { result.add(makeGuestResolveInfo(component, componentKind, null,
+                            android.content.IntentFilter.MATCH_CATEGORY_EMPTY)); } catch (Throwable ignored) {}
+                    continue;
+                }
+                if (filters == null) continue;
+                for (android.content.IntentFilter filter : filters) {
+                    if (defaultOnly && !filter.hasCategory(android.content.Intent.CATEGORY_DEFAULT)) continue;
+                    int match = filter.match(intent.getAction(), type, intent.getScheme(), intent.getData(),
+                            intent.getCategories(), "GuestPackageRegistry");
+                    if (match < 0) continue;
+                    try { result.add(makeGuestResolveInfo(component, componentKind, filter, match)); }
+                    catch (Throwable t) { System.out.println("GuestPackageRegistry resolve component FAIL " + component + " :: " + t); }
+                }
+            }
+        }
+        java.util.Collections.sort(result, (left, right) -> {
+            int priority = Integer.compare(right.priority, left.priority);
+            if (priority != 0) return priority;
+            int match = Integer.compare(right.match, left.match);
+            if (match != 0) return match;
+            return Boolean.compare(right.isDefault, left.isDefault);
+        });
+        return result;
+    }
+    static Object overlayGuestResolveSlice(Object base, String componentKind, Object[] args) {
         try {
             Class<?> sliceClass = Class.forName("android.content.pm.ParceledListSlice");
-            Object value = sliceClass.getMethod("getList").invoke(base);
-            if (!(value instanceof java.util.List)) return base;
-            java.util.ArrayList<Object> merged = new java.util.ArrayList<>(((java.util.List) value).size());
-            for (Object item : (java.util.List) value) {
-                if (item instanceof android.content.pm.ResolveInfo)
-                    merged.add(guestResolveInfo((android.content.pm.ResolveInfo) item, componentKind));
-                else if (item instanceof android.content.pm.ProviderInfo && "provider".equals(componentKind)) {
-                    android.content.pm.ProviderInfo pi = (android.content.pm.ProviderInfo) item;
-                    try { merged.add(guestProviderInfo(new android.content.ComponentName(pi.packageName, pi.name))); }
-                    catch (Throwable ignored) { merged.add(item); }
-                } else merged.add(item);
+            java.util.ArrayList<Object> merged = new java.util.ArrayList<>();
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            Object value = base == null ? null : sliceClass.getMethod("getList").invoke(base);
+            if (value instanceof java.util.List) for (Object item : (java.util.List) value) {
+                Object copy = item instanceof android.content.pm.ResolveInfo
+                        ? guestResolveInfo((android.content.pm.ResolveInfo) item, componentKind) : item;
+                merged.add(copy);
+                if (copy instanceof android.content.pm.ResolveInfo) {
+                    android.content.pm.ResolveInfo ri = (android.content.pm.ResolveInfo) copy;
+                    android.content.ComponentName cn = resolveInfoComponent(ri, componentKind);
+                    if (cn != null) seen.add(cn.flattenToString());
+                }
+            }
+            android.content.Intent intent = guestResolveIntent(args);
+            if (intent != null) for (android.content.pm.ResolveInfo ri : queryGuestComponents(intent, componentKind, guestIntentFlags(args))) {
+                android.content.ComponentName cn = resolveInfoComponent(ri, componentKind);
+                if (cn != null && seen.add(cn.flattenToString())) merged.add(ri);
             }
             return sliceClass.getConstructor(java.util.List.class).newInstance(merged);
         } catch (Throwable t) {
@@ -1663,9 +1919,24 @@ public class SystemServerProbe {
         }
     }
 
+    static android.content.ComponentName resolveInfoComponent(android.content.pm.ResolveInfo info, String kind) {
+        if (info == null) return null;
+        if ("service".equals(kind) && info.serviceInfo != null)
+            return new android.content.ComponentName(info.serviceInfo.packageName, info.serviceInfo.name);
+        if ("provider".equals(kind) && info.providerInfo != null)
+            return new android.content.ComponentName(info.providerInfo.packageName, info.providerInfo.name);
+        if (info.activityInfo != null) return new android.content.ComponentName(info.activityInfo.packageName, info.activityInfo.name);
+        return null;
+    }
     static android.content.pm.ResolveInfo overlayGuestResolve(android.content.pm.ResolveInfo base,
-            String componentKind) {
-        return guestResolveInfo(base, componentKind);
+            String componentKind, Object[] args) {
+        android.content.pm.ResolveInfo guest = guestResolveIntent(args) == null ? null
+                : queryGuestComponents(guestResolveIntent(args), componentKind, guestIntentFlags(args)).stream().findFirst().orElse(null);
+        if (base == null) return guest;
+        android.content.ComponentName baseComponent = resolveInfoComponent(base, componentKind);
+        if (baseComponent != null && guestPackages.containsKey(baseComponent.getPackageName()))
+            return guestResolveInfo(base, componentKind);
+        return guest == null ? base : guest;
     }
     static volatile Object gGuestActivity;
     static volatile Object gGuestDecor;
@@ -3324,6 +3595,49 @@ public class SystemServerProbe {
             }
             if (cmd.equals("tap")) { guestCmdTap(arg, false); final String a2 = arg; new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> guestCmdTap(a2, true), 50L); return; }
             if (cmd.equals("launch")) { System.out.println("SystemServerProbe: GuestCmd launch " + arg + " -> " + launchGuestActivity(arg, null)); return; }
+            if (cmd.equals("resolve")) {
+                String[] parts = arg.split("\\s+", 3);
+                if (parts.length < 2 || !(gLauncherActivity instanceof android.content.Context)) {
+                    System.out.println("SystemServerProbe: GuestCmd resolve needs <activity|service|receiver|provider> <action> [uri]"); return;
+                }
+                android.content.Intent query = new android.content.Intent(parts[1]);
+                if (parts.length > 2) {
+                    query.setData(android.net.Uri.parse(parts[2]));
+                    query.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+                }
+                java.util.List<android.content.pm.ResolveInfo> direct = queryGuestComponents(query, parts[0], 0);
+                if (direct.isEmpty() && "android.intent.action.VIEW".equals(parts[1])) {
+                    String resolvedType = query.resolveTypeIfNeeded(((android.content.Context) gLauncherActivity).getContentResolver());
+                    for (java.util.Map.Entry<android.content.ComponentName, java.util.List<android.content.IntentFilter>> entry : gGuestIntentFilters.entrySet()) {
+                        if (!"org.lineageos.jelly".equals(entry.getKey().getPackageName())) continue;
+                        for (android.content.IntentFilter filter : entry.getValue()) {
+                            int filterMatch = filter.match(query.getAction(), resolvedType, query.getScheme(), query.getData(), query.getCategories(), "GuestPackageRegistry");
+                            System.out.println("SystemServerProbe: resolve diagnostic " + entry.getKey().flattenToShortString()
+                                    + " action=" + filter.hasAction(parts[1]) + " match=" + filterMatch + " filter=" + filter);
+                        }
+                    }
+                }
+                android.content.pm.PackageManager pm = ((android.content.Context) gLauncherActivity).getPackageManager();
+                java.util.List<android.content.pm.ResolveInfo> matches;
+                if ("service".equals(parts[0])) matches = pm.queryIntentServices(query, 0);
+                else if ("receiver".equals(parts[0])) matches = pm.queryBroadcastReceivers(query, 0);
+                else if ("provider".equals(parts[0])) matches = pm.queryIntentContentProviders(query, 0);
+                else {
+                    if (android.content.Intent.ACTION_MAIN.equals(parts[1]))
+                        query.addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+                    matches = pm.queryIntentActivities(query, 0);
+                }
+                java.util.ArrayList<String> guestMatches = new java.util.ArrayList<>();
+                if (matches != null) for (android.content.pm.ResolveInfo ri : matches) {
+                    android.content.ComponentName cn = resolveInfoComponent(ri, parts[0]);
+                    if (cn != null && guestPackages.containsKey(cn.getPackageName()))
+                        guestMatches.add(cn.flattenToShortString() + "[match=0x" + Integer.toHexString(ri.match)
+                                + ",priority=" + ri.priority + ",default=" + ri.isDefault + "]");
+                }
+                System.out.println("SystemServerProbe: GuestCmd resolve kind=" + parts[0] + " action=" + parts[1]
+                        + " direct=" + direct.size() + " total=" + (matches == null ? 0 : matches.size()) + " guest=" + guestMatches);
+                return;
+            }
             if (cmd.equals("service")) {
                 String[] parts = arg.split("\\s+", 2);
                 String spec = parts.length > 0 ? parts[0] : "";
@@ -6418,29 +6732,37 @@ public class SystemServerProbe {
                     return addGuestPackagesToSlice(base, name.equals("getInstalledApplications"));
                 }
                 if (name.equals("queryIntentActivities") || name.equals("queryIntentActivityOptions"))
-                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "activity");
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "activity", a);
                 if (name.equals("queryIntentReceivers"))
-                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "receiver");
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "receiver", a);
                 if (name.equals("queryIntentServices"))
-                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "service");
-                if (name.equals("queryIntentContentProviders") || name.equals("queryContentProviders"))
-                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "provider");
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "service", a);
+                if (name.equals("queryIntentContentProviders"))
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "provider", a);
+                if (name.equals("queryContentProviders"))
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "provider", null);
                 if (name.equals("resolveIntent") || name.equals("resolveActivity"))
-                    return overlayGuestResolve((android.content.pm.ResolveInfo) invokePackageManager(real, m, a), "activity");
+                    return overlayGuestResolve((android.content.pm.ResolveInfo) invokePackageManager(real, m, a), "activity", a);
                 if (name.equals("resolveService"))
-                    return overlayGuestResolve((android.content.pm.ResolveInfo) invokePackageManager(real, m, a), "service");
+                    return overlayGuestResolve((android.content.pm.ResolveInfo) invokePackageManager(real, m, a), "service", a);
                 if (name.equals("getServiceInfo") && a != null && a.length > 0
                         && a[0] instanceof android.content.ComponentName
-                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName()))
-                    return guestServiceInfo((android.content.ComponentName) a[0]);
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName())) {
+                    try { return guestServiceInfo((android.content.ComponentName) a[0]); }
+                    catch (android.content.pm.PackageManager.NameNotFoundException missing) { return null; }
+                }
                 if (name.equals("getReceiverInfo") && a != null && a.length > 0
                         && a[0] instanceof android.content.ComponentName
-                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName()))
-                    return guestReceiverInfo((android.content.ComponentName) a[0]);
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName())) {
+                    try { return guestReceiverInfo((android.content.ComponentName) a[0]); }
+                    catch (android.content.pm.PackageManager.NameNotFoundException missing) { return null; }
+                }
                 if (name.equals("getProviderInfo") && a != null && a.length > 0
                         && a[0] instanceof android.content.ComponentName
-                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName()))
-                    return guestProviderInfo((android.content.ComponentName) a[0]);
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName())) {
+                    try { return guestProviderInfo((android.content.ComponentName) a[0]); }
+                    catch (android.content.pm.PackageManager.NameNotFoundException missing) { return null; }
+                }
                 if (a != null && a.length > 0 && a[0] instanceof String
                         && guestPackages.containsKey((String) a[0])) {
                     String packageName = (String) a[0];
@@ -6460,7 +6782,8 @@ public class SystemServerProbe {
                 if (name.equals("getActivityInfo") && a != null && a.length > 0
                         && a[0] instanceof android.content.ComponentName
                         && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName())) {
-                    return guestActivityInfo((android.content.ComponentName) a[0]);
+                    try { return guestActivityInfo((android.content.ComponentName) a[0]); }
+                    catch (android.content.pm.PackageManager.NameNotFoundException missing) { return null; }
                 }
                 if (name.equals("asBinder")) return holder[0];
                 try {
@@ -6869,6 +7192,34 @@ public class SystemServerProbe {
             return wrapper;
         } catch (Throwable t) {
             System.out.println("SystemServerProbe: wrap color_display FAIL " + t);
+            return realBinder;
+        }
+    }
+    static IBinder wrapShortcutService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.content.pm.ShortcutManager").getClassLoader();
+            Class<?> iface = Class.forName("android.content.pm.IShortcutService", true, cl);
+            Class<?> stub = Class.forName("android.content.pm.IShortcutService$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+                String name = m.getName();
+                if (name.equals("asBinder")) return holder[0];
+                if (name.equals("setDynamicShortcuts") || name.equals("addDynamicShortcuts")
+                        || name.equals("updateShortcuts")) {
+                    System.out.println("SystemServerProbe: ShortcutService " + name + " accepted for guest package");
+                    return Boolean.TRUE;
+                }
+                try { return m.invoke(real, a); }
+                catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+            });
+            IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
+            holder[0] = wrapper;
+            System.out.println("SystemServerProbe: wrapped shortcut service for guest package catalog");
+            return wrapper;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: wrap shortcut service FAIL " + t);
             return realBinder;
         }
     }
@@ -7411,6 +7762,7 @@ public class SystemServerProbe {
                 if (key.equals("accessibility")) b = wrapAccessibilityService(b);
                 if (key.equals("notification")) b = wrapNotificationService(b);
                 if (key.equals("color_display")) b = wrapColorDisplayService(b);
+                if (key.equals("shortcut")) b = wrapShortcutService(b);
                 if (key.equals("clipboard")) b = wrapClipboardService(b);
                 if (key.equals("webviewupdate")) b = wrapWebViewUpdateService(b);
                 if (key.equals("connectivity")) b = wrapConnectivityService(b);
@@ -7946,6 +8298,7 @@ public class SystemServerProbe {
         } catch (Throwable th) {
             System.out.println("SystemServerProbe: install ActivityThread.sMainThreadHandler FAIL " + th);
         }
+        scheduleFrameworkApplicationFixer();
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
         Class<?> ss = Class.forName("com.android.server.SystemServer");
