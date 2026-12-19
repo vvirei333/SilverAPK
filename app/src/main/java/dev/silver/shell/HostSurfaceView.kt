@@ -621,8 +621,42 @@ class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Ca
         }
     }
 
+    // System/secure/global settings the guest should mirror from the host (read-only for the guest).
+    private var lastHostSettings = ""
+    private var lastHostSettingsWrite = 0L
+    private fun writeHostSettings(nowMs: Long) {
+        if (nowMs - lastHostSettingsWrite < 3000L) return
+        lastHostSettingsWrite = nowMs
+        runCatching {
+            val ctx = context.applicationContext
+            val cr = ctx.contentResolver
+            fun g(tb: String, k: String): String = (Class.forName("android.provider.Settings\$$tb") as Class<*>)
+                .getMethod("getString", android.content.ContentResolver::class.java, String::class.java)
+                .invoke(null, cr, k)?.toString() ?: ""
+            val sb = StringBuilder()
+            for ((tb, keys) in listOf(
+                "System" to listOf("screen_brightness", "screen_brightness_mode", "screen_off_timeout", "font_scale", "accelerometer_rotation", "locale", "time_12_24", "volume_music", "volume_ring", "volume_alarm", "haptic_feedback_enabled", "sound_effects_enabled"),
+                "Secure" to listOf("ui_night_mode", "default_input_method", "long_press_timeout", "accessibility_reduce_motion" ),
+                "Global" to listOf("wifi_on", "bluetooth_on", "airplane_mode_on", "zen_mode", "auto_time", "auto_time_zone", "mobile_data", "low_power"),
+            )) {
+                for (k in keys) { val v = g(tb, k); if (v.isNotEmpty()) sb.append(tb.lowercase()).append(';').append(k).append('=').append(v.replace('\n', ' ')).append('\n') }
+            }
+            sb.append("config;fontScale=").append(ctx.resources.configuration.fontScale).append('\n')
+            val night = (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+            sb.append("config;night=").append(if (night) 1 else 0).append('\n')
+            val txt = sb.toString()
+            if (txt != lastHostSettings) {
+                lastHostSettings = txt
+                val tmp = File(sfs, "host-settings.txt.tmp")
+                tmp.writeText(txt)
+                tmp.renameTo(File(sfs, "host-settings.txt"))
+            }
+        }
+    }
+
     private fun writeHostStatus(nowMs: Long) {
         val buf = shared ?: return
+        writeHostSettings(nowMs)
         val ctx = context.applicationContext
         var level = -1
         var status = 0

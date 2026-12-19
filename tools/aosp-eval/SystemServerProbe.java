@@ -182,6 +182,90 @@ public class SystemServerProbe {
     static String safeMapKeys(Object m) {
         try { if (!(m instanceof java.util.Map)) return String.valueOf(m); java.util.Map<?, ?> mm = (java.util.Map<?, ?>) m; return mm.size() + ":" + mm.keySet(); } catch (Throwable t) { return "?"; }
     }
+    // The guest BiometricScheduler spins forever (UserSwitchClient finishes -> next one) and floods the
+    // host hwservicemanager with IBiometricsFingerprint lookups. Biometrics are not functional in the
+    // guest: stop their handler threads.
+    static final java.util.Set<String> gBioStopped = new java.util.HashSet<>();
+    static void stopBiometricLoops() {
+        try {
+            for (Thread t : Thread.getAllStackTraces().keySet()) {
+                String nm = t.getName();
+                if (!(nm.startsWith("FingerprintHandler") || nm.startsWith("FaceHandler") || nm.startsWith("BiometricScheduler"))) continue;
+                if (gBioStopped.contains(nm)) continue;
+                Object q = t instanceof android.os.HandlerThread ? ((android.os.HandlerThread) t).quitSafely() : Boolean.FALSE;
+                gBioStopped.add(nm);
+                System.out.println("SystemServerProbe: biometric loop thread " + nm + " id=" + t.getId() + " quitSafely=" + q);
+            }
+        } catch (Throwable ig) {}
+    }
+    // Mirror host system settings into the guest (host writes root/sfs/host-settings.txt).
+    static String gHostSettingsApplied = "";
+    static long gHostSettingsStamp;
+    static void applyHostSettings() {
+        try {
+            java.io.File f = gpuStateFile("host-settings.txt");
+            if (!f.isFile() || f.lastModified() == gHostSettingsStamp) return;
+            gHostSettingsStamp = f.lastModified();
+            String txt = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            if (txt.equals(gHostSettingsApplied)) return;
+            float fontScale = 0f; int night = -1; String locale = null;
+            StringBuilder sb = new StringBuilder();
+            for (String line : txt.split("\n")) {
+                int s1 = line.indexOf(';'), e = line.indexOf('=');
+                if (s1 < 0 || e < s1) continue;
+                String tb = line.substring(0, s1), k = line.substring(s1 + 1, e), v = line.substring(e + 1).trim();
+                if (isProvisionKey(k)) continue;
+                if (k.equals("screen_off_timeout") || k.equals("stay_on_while_plugged_in")) continue;
+                if (!tb.equals("config")) {
+                    if (!v.equals(gFakeSettings.get(k))) {
+                        gFakeSettings.put(k, v);
+                        sb.append(tb).append('.').append(k).append('=').append(v).append(' ');
+                    }
+                } else if (k.equals("fontScale")) fontScale = Float.parseFloat(v);
+                else if (k.equals("night")) night = Integer.parseInt(v);
+            }
+            gHostSettingsApplied = txt;
+            System.out.println("SystemServerProbe: HostSettings applied " + sb + "fontScale=" + fontScale + " night=" + night);
+            applyGuestConfiguration(fontScale, night);
+        } catch (Throwable t) { System.out.println("SystemServerProbe: HostSettings FAIL " + t); }
+    }
+    static float gGuestFontScale = 1f;
+    static int gGuestNight = -1;
+    static void applyGuestConfiguration(float fontScale, int night) {
+        try {
+            if (fontScale <= 0f) fontScale = 1f;
+            if (fontScale == gGuestFontScale && night == gGuestNight) return;
+            gGuestFontScale = fontScale; gGuestNight = night;
+            Object at = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null);
+            Object sysCtx = at == null ? null : at.getClass().getMethod("getSystemContext").invoke(at);
+            java.util.List<Object> ctxs = new java.util.ArrayList<>();
+            if (sysCtx instanceof android.content.Context) ctxs.add(sysCtx);
+            for (String pn : new String[]{"com.android.launcher3", "com.android.systemui", "android"}) {
+                try { Object a2 = ((android.content.Context) sysCtx).createPackageContext(pn, 0); if (a2 != null) ctxs.add(a2); } catch (Throwable ig) {}
+            }
+            Object[] apps = {gLauncherApp, gSuiApp, gGuestApp};
+            for (Object app : apps) if (app instanceof android.content.Context) ctxs.add(app);
+            for (Object d : new Object[]{gLauncherDecor, gGuestDecor}) if (d instanceof android.view.View) {
+                android.content.Context c = ((android.view.View) d).getContext();
+                android.content.Context c2 = c;
+                for (int i = 0; i < 4 && c2 != null; i++) { ctxs.add(c2); c2 = c2 instanceof android.content.ContextWrapper ? ((android.content.ContextWrapper) c2).getBaseContext() : null; }
+            }
+            int n = 0;
+            for (Object o : ctxs) {
+                if (!(o instanceof android.content.Context)) continue;
+                try {
+                    android.content.Context c = (android.content.Context) o;
+                    android.content.res.Resources r = c.getResources();
+                    android.content.res.Configuration cfg = new android.content.res.Configuration(r.getConfiguration());
+                    cfg.fontScale = fontScale;
+                    if (night >= 0) cfg.uiMode = (cfg.uiMode & ~android.content.res.Configuration.UI_MODE_NIGHT_MASK) | (night == 1 ? android.content.res.Configuration.UI_MODE_NIGHT_YES : android.content.res.Configuration.UI_MODE_NIGHT_NO);
+                    r.updateConfiguration(cfg, r.getDisplayMetrics());
+                    n++;
+                } catch (Throwable ig) {}
+            }
+            System.out.println("SystemServerProbe: GuestConfiguration applied fontScale=" + fontScale + " night=" + night + " contexts=" + n);
+        } catch (Throwable t) { System.out.println("SystemServerProbe: GuestConfiguration FAIL " + t); }
+    }
     static Object findViewRootByTitle(String title) {
         try {
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
@@ -2225,6 +2309,9 @@ public class SystemServerProbe {
                     if (gGpuDirect) gpuWatchWindows();
 
                     if (gGpuDirect && gGpuRoot != null) installNullSafeWrapper("notification", "android.app.INotificationManager");
+                    stopBiometricLoops();
+                    installHwServiceFilter();
+                    applyHostSettings();
                     ensureProvisioned();
                 } catch (Throwable ig) {}
                 h.postDelayed(this, 150L);
@@ -4951,6 +5038,45 @@ public class SystemServerProbe {
                 try { java.lang.reflect.Field sf0 = Class.forName("android.app.NotificationManager").getDeclaredField("sService"); sf0.setAccessible(true); sf0.set(null, null); System.out.println("SystemServerProbe: NotificationManager.sService cache cleared"); } catch (Throwable ig) {}
             }
         } catch (Throwable t) { gNullSafeWrapped.remove(svcName); System.out.println("SystemServerProbe: null-safe wrapper " + svcName + " FAIL " + t); }
+    }
+    // Block guest lookups of hardware HALs that cannot exist in-process (they make host hwservicemanager
+    // try to start the lazy service thousands of times per second).
+    static volatile boolean gHwFiltered = false;
+    static void installHwServiceFilter() {
+        if (gHwFiltered) return;
+        gHwFiltered = true;
+        try {
+            String svcName = "hwservicemanager", ifaceName = "android.os.IServiceManager";
+            ClassLoader cl = Class.forName(ifaceName, true, ClassLoader.getSystemClassLoader()).getClassLoader();
+            Class<?> iface = Class.forName(ifaceName, true, cl);
+            Class<?> stub = Class.forName(ifaceName + "$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            IBinder realBinder = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, svcName);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            int[] blocked = {0};
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{IBinder.class, iface}, (p, m, a) -> {
+                if (m.getDeclaringClass() == IBinder.class) {
+                    String mn = m.getName();
+                    if (mn.equals("queryLocalInterface")) return (a != null && a.length == 1 && desc.equals(a[0])) ? p : null;
+                    if (mn.equals("getInterfaceDescriptor")) return desc;
+                    if (mn.equals("isBinderAlive") || mn.equals("pingBinder")) return Boolean.TRUE;
+                    if (mn.equals("linkToDeath") || mn.equals("unlinkToDeath")) return null;
+                    if (mn.equals("getExtension")) return null;
+                    try { return m.invoke(realBinder, a); } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                }
+                String n0 = a != null && a.length > 0 && a[0] instanceof String ? (String) a[0] : "";
+                if (n0.contains("biometrics") || n0.contains("gnss") || n0.contains("radio")) {
+                    if (blocked[0]++ < 5) System.out.println("SystemServerProbe: hw filter blocked " + m.getName() + " " + n0);
+                    return m.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                }
+                try { return m.invoke(real, a); } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                catch (Throwable t) { throw new java.lang.reflect.UndeclaredThrowableException(t); }
+            });
+            java.lang.reflect.Method add = Class.forName("android.os.ServiceManager").getMethod("addService", String.class, IBinder.class);
+            add.setAccessible(true);
+            add.invoke(null, svcName, proxy);
+            System.out.println("SystemServerProbe: hw service filter installed");
+        } catch (Throwable t) { gHwFiltered = false; System.out.println("SystemServerProbe: hw service filter FAIL " + t); }
     }
     static IBinder wrapUserService(IBinder realBinder) {
         try {
