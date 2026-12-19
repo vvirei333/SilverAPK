@@ -1421,7 +1421,8 @@ public class SystemServerProbe {
             {"DocumentsUI", "com.android.documentsui"}, {"SettingsProvider", "com.android.providers.settings"},
             {"NetworkStack", "com.android.networkstack"}, {"InputDevices", "com.android.inputdevices"},
             {"SettingsIntelligence", "com.android.settings.intelligence"}, {"Dialer", "com.android.dialer"},
-            {"Contacts", "com.android.contacts"}, {"TeleService", "com.android.phone"},
+            {"Contacts", "com.android.contacts"}, {"ContactsProvider", "com.android.providers.contacts"},
+            {"TeleService", "com.android.phone"},
             {"Telecom", "com.android.server.telecom"}, {"DownloadProvider", "com.android.providers.downloads"},
             {"DownloadProviderUi", "com.android.providers.downloads.ui"},
             {"ExternalStorageProvider", "com.android.externalstorage"},
@@ -2043,6 +2044,80 @@ public class SystemServerProbe {
             }
         }, 400L);
     }
+
+    static synchronized Object[] ensureGuestApplication(String packageName,
+            android.content.pm.ApplicationInfo suppliedInfo) throws Exception {
+        android.content.pm.ApplicationInfo appInfo = suppliedInfo == null
+                ? guestApplicationInfo(packageName, hostApplicationInfo(packageName))
+                : guestApk(new android.content.pm.ApplicationInfo(suppliedInfo));
+        if (appInfo == null) throw new IllegalStateException("No guest ApplicationInfo for " + packageName);
+        if (appInfo.uid > 0 && appInfo.uid != 1000) gGuestPackageUids.put(packageName, Integer.valueOf(appInfo.uid));
+        String dataRoot = System.getenv("ANDROID_DATA");
+        if (dataRoot == null || dataRoot.isEmpty()) dataRoot = "/data/user/0/dev.silver.shell/files";
+        java.io.File appData = new java.io.File(dataRoot, "guest_apps/" + packageName);
+        for (String sub : new String[]{"", "/files", "/cache", "/databases", "/shared_prefs", "/code_cache", "/no_backup"}) {
+            java.io.File d = new java.io.File(appData, sub);
+            d.mkdirs(); d.setReadable(true, false); d.setWritable(true, false); d.setExecutable(true, false);
+        }
+        appInfo.dataDir = appData.getAbsolutePath();
+        try { setField(appInfo, "credentialProtectedDataDir", appData.getAbsolutePath()); } catch (Throwable ignored) {}
+        try { setField(appInfo, "deviceProtectedDataDir", appData.getAbsolutePath()); } catch (Throwable ignored) {}
+        Object[] cached = gGuestApps.get(packageName);
+        if (cached != null && cached.length >= 2 && cached[0] != null && cached[1] instanceof android.app.Application)
+            return new Object[]{cached[0], cached[1], appInfo};
+        String apkPath = appInfo.sourceDir;
+        if (apkPath == null || apkPath.isEmpty()) throw new IllegalStateException("No guest APK for " + packageName);
+        Class<?> atCls = Class.forName("android.app.ActivityThread");
+        Object at = atCls.getMethod("currentActivityThread").invoke(null);
+        Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
+        Object compat = compatCls.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
+        Object loadedApk = atCls.getMethod("getPackageInfoNoCheck", android.content.pm.ApplicationInfo.class, compatCls)
+                .invoke(at, appInfo, compat);
+        ClassLoader appCl = new SuiClassLoader(apkPath, ClassLoader.getSystemClassLoader());
+        java.lang.reflect.Field clF = findFieldRecursive(loadedApk, "mClassLoader");
+        if (clF != null) { clF.setAccessible(true); clF.set(loadedApk, appCl); }
+        java.lang.reflect.Method makeApp = loadedApk.getClass().getDeclaredMethod("makeApplication", boolean.class,
+                Class.forName("android.app.Instrumentation"));
+        makeApp.setAccessible(true);
+        Object prevInit = null;
+        try {
+            java.lang.reflect.Field mia = atCls.getDeclaredField("mInitialApplication");
+            mia.setAccessible(true); prevInit = mia.get(at); mia.set(at, null);
+        } catch (Throwable ignored) {}
+        android.app.Application app;
+        try { app = (android.app.Application) makeApp.invoke(loadedApk, false, null); }
+        finally {
+            if (prevInit != null) try {
+                java.lang.reflect.Field mia = atCls.getDeclaredField("mInitialApplication");
+                mia.setAccessible(true); mia.set(at, prevInit);
+            } catch (Throwable ignored) {}
+        }
+        if (app == null) throw new IllegalStateException("LoadedApk.makeApplication returned null for " + packageName);
+        try {
+            android.content.Context base = app.getBaseContext();
+            android.content.Context dp = base.createDeviceProtectedStorageContext();
+            boolean webViewApp = "org.lineageos.jelly".equals(packageName) || "com.silver.aosptest".equals(packageName)
+                    || "com.android.browser".equals(packageName) || "org.mozilla.firefox".equals(packageName);
+            if (!webViewApp) {
+                java.lang.reflect.Field mb = findFieldRecursive(app, "mBase");
+                if (mb != null) mb.set(app, dp);
+                if (dp.getApplicationContext() != app) {
+                    java.lang.reflect.Field loc = findFieldRecursive(dp, "mOuterContext");
+                    if (loc != null) loc.set(dp, app);
+                }
+            }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: GuestApplication context setup FAIL pkg=" + packageName + " :: " + t); }
+        gGuestApps.put(packageName, new Object[]{loadedApk, app});
+        guestSetInitialApplication(app);
+        try { applyGuestConfiguration(gGuestFontScale, gGuestNight); } catch (Throwable ignored) {}
+        try { app.onCreate(); System.out.println("SystemServerProbe: GuestApplication onCreate OK pkg=" + packageName); }
+        catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: GuestApplication onCreate FAIL pkg=" + packageName + " :: " + c);
+            c.printStackTrace(System.out);
+        }
+        return new Object[]{loadedApk, app, appInfo};
+    }
     static volatile boolean gWebViewBypassTried = false;
     // WebViewFactory refuses to run when Process.myUid() looks privileged (guest apps run with
     // virtual uid 1000) and WebViewUpdateService refuses Binder.getCallingUid()==SYSTEM_UID.
@@ -2193,56 +2268,13 @@ public class SystemServerProbe {
                 gGuestBackStack.addLast(previousIntent);
             }
             if (switchingGuestActivity) closeGuestActivity(false, false);
-            // Load (or reuse) Application for this package
-            android.app.Application app = null;
-            Object loadedApk = null;
-            Object[] cached = gGuestApps.get(pkg);
-            if (cached != null) { app = (android.app.Application) cached[1]; loadedApk = cached[0]; System.out.println("SystemServerProbe: GuestLaunch reuse app pkg=" + pkg + " app=" + app); }
-            if (app == null) {
-                Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
-                Object compat = compatCls.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
-                loadedApk = atCls.getMethod("getPackageInfoNoCheck", android.content.pm.ApplicationInfo.class, compatCls).invoke(at, appInfo, compat);
-                ClassLoader appParent = ClassLoader.getSystemClassLoader();
-                ClassLoader appCl = new SuiClassLoader(apkPath, appParent);
-                java.lang.reflect.Field clF = findFieldRecursive(loadedApk, "mClassLoader");
-                if (clF != null) { clF.setAccessible(true); clF.set(loadedApk, appCl); }
-                java.lang.reflect.Method makeApp = loadedApk.getClass().getDeclaredMethod("makeApplication", boolean.class, Class.forName("android.app.Instrumentation"));
-                makeApp.setAccessible(true);
-                Object prevInit = null;
-                try {
-                    java.lang.reflect.Field mia = atCls.getDeclaredField("mInitialApplication"); mia.setAccessible(true); prevInit = mia.get(at); mia.set(at, null);
-                } catch (Throwable ig) {}
-                try {
-                    app = (android.app.Application) makeApp.invoke(loadedApk, false, null);
-                } finally {
-                    try { if (prevInit != null) { java.lang.reflect.Field mia = atCls.getDeclaredField("mInitialApplication"); mia.setAccessible(true); mia.set(at, prevInit); } } catch (Throwable ig) {}
-                }
-                if (app == null) { System.out.println("SystemServerProbe: GuestLaunch makeApplication null pkg=" + pkg); return false; }
-                try {
-                    android.content.Context gBase = app.getBaseContext();
-                    android.content.Context gDp = gBase.createDeviceProtectedStorageContext();
-                    boolean webViewApp = "org.lineageos.jelly".equals(pkg) || "com.silver.aosptest".equals(pkg) || "com.android.browser".equals(pkg) || "org.mozilla.firefox".equals(pkg);
-                    if (!webViewApp) {
-                        java.lang.reflect.Field mb = findFieldRecursive(app, "mBase");
-                        if (mb != null) mb.set(app, gDp);
-                        if (gDp.getApplicationContext() != app) {
-                            java.lang.reflect.Field loc = findFieldRecursive(gDp, "mOuterContext");
-                            if (loc != null) loc.set(gDp, app);
-                        }
-                    }
-                    System.out.println("SystemServerProbe: GuestLaunch ctx " + ctxDiag("gBase", gBase) + " " + ctxDiag("gDp", gDp) + " " + ctxDiag("gApp", app) + (webViewApp ? " (credential base for WebView)" : ""));
-                } catch (Throwable td) { System.out.println("SystemServerProbe: GuestLaunch dp context FAIL " + td); }
-                gGuestApps.put(pkg, new Object[]{loadedApk, app});
-                guestSetInitialApplication(app);
-                try { app.onCreate(); System.out.println("SystemServerProbe: GuestLaunch Application.onCreate OK pkg=" + pkg + " cls=" + app.getClass().getName()); }
-                catch (Throwable to) {
-                    Throwable c = to instanceof java.lang.reflect.InvocationTargetException && to.getCause() != null ? to.getCause() : to;
-                    System.out.println("SystemServerProbe: GuestLaunch Application.onCreate FAIL " + c);
-                    c.printStackTrace(System.out);
-                }
-            } else {
-                guestSetInitialApplication(app);
-            }
+            // Load (or reuse) the guest Application through the shared runtime used by
+            // components started outside an Activity as well.
+            Object[] guestRuntime = ensureGuestApplication(pkg, appInfo);
+            Object loadedApk = guestRuntime[0];
+            android.app.Application app = (android.app.Application) guestRuntime[1];
+            appInfo = (android.content.pm.ApplicationInfo) guestRuntime[2];
+            System.out.println("SystemServerProbe: GuestLaunch Application ready pkg=" + pkg + " app=" + app);
             gGuestApp = app;
             try { guestSetInitialApplication(app); } catch (Throwable ig) {}
             try { applyGuestConfiguration(gGuestFontScale, gGuestNight); } catch (Throwable ig) {}
@@ -2672,6 +2704,8 @@ public class SystemServerProbe {
     static Object gFakeContentProvider = null;
     static final IBinder gFakeProviderBinder = new android.os.Binder();
     static final java.util.Set<String> gFakeProviderLogged = new java.util.HashSet<>();
+    static final java.util.Map<String, Object> gGuestProviderHolders = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<String, Object> gGuestProviders = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.Map<String, String> gFakeSettings = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.concurrent.atomic.AtomicInteger gFakeProvLog = new java.util.concurrent.atomic.AtomicInteger();
     static String fakeSettingValue(String key) {
@@ -2815,6 +2849,57 @@ public class SystemServerProbe {
             return holder;
         } catch (Throwable t) {
             System.out.println("SystemServerProbe: fake provider holder FAIL auth=" + authority + " :: " + t);
+            return null;
+        }
+    }
+    static android.content.pm.ProviderInfo findGuestProviderByAuthority(String authority) {
+        if (authority == null) return null;
+        for (android.content.pm.PackageInfo pi : guestPackages.values()) {
+            if (pi.providers == null) continue;
+            for (android.content.pm.ProviderInfo provider : pi.providers) {
+                if (provider.authority == null) continue;
+                for (String item : provider.authority.split(";"))
+                    if (authority.equals(item.trim())) return provider;
+            }
+        }
+        return null;
+    }
+    static Object makeGuestProviderHolder(String authority) {
+        Object existing = gGuestProviderHolders.get(authority);
+        if (existing != null) return existing;
+        try {
+            android.content.pm.ProviderInfo archived = findGuestProviderByAuthority(authority);
+            if (archived == null) return null;
+            android.content.ComponentName cn = new android.content.ComponentName(archived.packageName, archived.name);
+            android.content.pm.ProviderInfo info = guestProviderInfo(cn);
+            Object[] runtime = ensureGuestApplication(info.packageName, info.applicationInfo);
+            android.app.Application app = (android.app.Application) runtime[1];
+            ClassLoader loader = (ClassLoader) getFieldRecursive(runtime[0], "mClassLoader");
+            if (loader == null) loader = app.getClass().getClassLoader();
+            Class<?> providerClass = loader.loadClass(info.name);
+            android.content.ContentProvider provider = (android.content.ContentProvider) providerClass.getDeclaredConstructor().newInstance();
+            provider.attachInfo(app.getBaseContext(), info);
+            java.lang.reflect.Method getIcp = findMethodRecursive(provider.getClass(), "getIContentProvider");
+            if (getIcp == null) getIcp = findMethodRecursive(android.content.ContentProvider.class, "getIContentProvider");
+            if (getIcp == null) throw new NoSuchMethodException("ContentProvider.getIContentProvider");
+            getIcp.setAccessible(true);
+            Object contentProvider = getIcp.invoke(provider);
+            if (contentProvider == null) throw new IllegalStateException("Provider transport is null for " + cn);
+            Class<?> holderClass = Class.forName("android.app.ContentProviderHolder");
+            Object holder = holderClass.getConstructor(android.content.pm.ProviderInfo.class).newInstance(info);
+            java.lang.reflect.Field providerField = findFieldRecursive(holder, "provider");
+            providerField.setAccessible(true); providerField.set(holder, contentProvider);
+            java.lang.reflect.Field noRelease = findFieldRecursive(holder, "noReleaseNeeded");
+            if (noRelease != null) { noRelease.setAccessible(true); noRelease.setBoolean(holder, true); }
+            Object raced = gGuestProviderHolders.putIfAbsent(authority, holder);
+            if (raced != null) return raced;
+            gGuestProviders.put(authority, provider);
+            System.out.println("SystemServerProbe: guest provider instantiated authority=" + authority + " component=" + cn);
+            return holder;
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: guest provider instantiate FAIL authority=" + authority + " :: " + c);
+            c.printStackTrace(System.out);
             return null;
         }
     }
@@ -6744,10 +6829,13 @@ public class SystemServerProbe {
                         if (a.length > 2 && a[2] instanceof String) auth = (String) a[2];
                         else for (Object o : a) { if (o instanceof String && !"android".equals(o)) { auth = (String) o; break; } }
                     }
-                    synchronized (gFakeProviderLogged) {
-                        if (gFakeProviderLogged.add(auth)) System.out.println("SystemServerProbe: fake provider for " + auth + " (no provider process launch)");
+                    Object h = makeGuestProviderHolder(auth);
+                    if (h == null) {
+                        synchronized (gFakeProviderLogged) {
+                            if (gFakeProviderLogged.add(auth)) System.out.println("SystemServerProbe: fake provider fallback for " + auth);
+                        }
+                        h = makeFakeProviderHolder(auth);
                     }
-                    Object h = makeFakeProviderHolder(auth);
                     if (h != null) return h;
                 }
                 try {

@@ -82,6 +82,7 @@ val packageGuestFramework by tasks.registering(Sync::class) {
         "SettingsIntelligence" to guestRoot.resolve("system/product/priv-app/SettingsIntelligence/SettingsIntelligence.apk"),
         "Dialer" to guestRoot.resolve("system/product/priv-app/Dialer/Dialer.apk"),
         "Contacts" to guestRoot.resolve("system/product/priv-app/Contacts/Contacts.apk"),
+        "ContactsProvider" to guestRoot.resolve("system/priv-app/ContactsProvider/ContactsProvider.apk"),
         "TeleService" to guestRoot.resolve("system/priv-app/TeleService/TeleService.apk"),
         "Telecom" to guestRoot.resolve("system/priv-app/Telecom/Telecom.apk"),
         "DownloadProvider" to guestRoot.resolve("system/priv-app/DownloadProvider/DownloadProvider.apk"),

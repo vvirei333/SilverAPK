@@ -274,7 +274,7 @@ object NativeRuntime {
         val apkNames = listOf(
             "SystemUI.apk", "Launcher3QuickStep.apk", "Settings.apk", "Jelly.apk", "LatinIME.apk",
             "PackageInstaller.apk", "DocumentsUI.apk", "SettingsProvider.apk", "NetworkStack.apk",
-            "InputDevices.apk", "SettingsIntelligence.apk", "Dialer.apk", "Contacts.apk", "TeleService.apk",
+            "InputDevices.apk", "SettingsIntelligence.apk", "Dialer.apk", "Contacts.apk", "ContactsProvider.apk", "TeleService.apk",
             "Telecom.apk", "DownloadProvider.apk", "DownloadProviderUi.apk", "ExternalStorageProvider.apk",
             "MediaProviderLegacy.apk", "webview.apk",
         )
