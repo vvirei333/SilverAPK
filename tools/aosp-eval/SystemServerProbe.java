@@ -1130,6 +1130,7 @@ public class SystemServerProbe {
         } catch (Throwable tdbg) { System.out.println("SystemServerProbe: re-inject display FAIL " + tdbg); }
         Class<?> atCls = Class.forName("android.app.ActivityThread");
         Object at = atCls.getMethod("currentActivityThread").invoke(null);
+        indexGuestPackages((android.content.Context)atCls.getMethod("getSystemContext").invoke(at));
         System.out.println("SystemServerProbe: SystemUI at=" + at);
         Object pm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
         System.out.println("SystemServerProbe: SystemUI pm=" + pm + " cls=" + pm.getClass().getName());
@@ -1409,23 +1410,65 @@ public class SystemServerProbe {
     }
 
     static final java.util.Map<String, Object[]> gGuestApps = new java.util.HashMap<>();
-    static android.content.pm.ApplicationInfo guestApk(android.content.pm.ApplicationInfo original) {
-        String name;
-        switch (original.packageName) {
-            case "com.android.systemui": name = "SystemUI"; break;
-            case "com.android.launcher3": name = "Launcher3QuickStep"; break;
-            case "com.android.settings": name = "Settings"; break;
-            case "org.lineageos.jelly": name = "Jelly"; break;
-            default: return original;
-        }
+    static final Map<String, android.content.pm.PackageInfo> guestPackages = new HashMap<>();
+    static void indexGuestPackages(android.content.Context ctx) {
         String dir = System.getenv("GUEST_APKS");
-        if (dir == null) return original;
-        java.io.File apk = new java.io.File(dir, name + ".apk");
-        if (!apk.isFile()) throw new IllegalStateException("Missing guest APK " + name);
+        if (dir == null || !guestPackages.isEmpty()) return;
+        String[][] entries = {
+            {"SystemUI", "com.android.systemui"}, {"Launcher3QuickStep", "com.android.launcher3"},
+            {"Settings", "com.android.settings"}, {"Jelly", "org.lineageos.jelly"}
+        };
+        for (String[] entry : entries) {
+            String path = new java.io.File(dir, entry[0] + ".apk").getAbsolutePath();
+            int flags = android.content.pm.PackageManager.GET_ACTIVITIES
+                    | android.content.pm.PackageManager.GET_META_DATA
+                    | android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS;
+            android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageArchiveInfo(path, flags);
+            if (pi == null || !entry[1].equals(pi.packageName) || pi.applicationInfo == null)
+                throw new IllegalStateException("Invalid guest manifest " + entry[0]);
+            pi.applicationInfo.sourceDir = pi.applicationInfo.publicSourceDir = path;
+            guestPackages.put(pi.packageName, pi);
+            System.out.println("GuestManifest " + pi.packageName + " activities="
+                    + (pi.activities == null ? 0 : pi.activities.length) + " version=" + pi.getLongVersionCode());
+        }
+    }
+
+    static android.content.pm.ApplicationInfo guestApk(android.content.pm.ApplicationInfo original) {
+        android.content.pm.PackageInfo pi = guestPackages.get(original.packageName);
+        if (pi == null) return original;
+        // Retain PMS-assigned identity, library paths and overlay configuration.
         android.content.pm.ApplicationInfo copy = new android.content.pm.ApplicationInfo(original);
-        copy.sourceDir = copy.publicSourceDir = apk.getAbsolutePath();
+        copy.sourceDir = copy.publicSourceDir = pi.applicationInfo.sourceDir;
+        copy.className = pi.applicationInfo.className;
+        copy.theme = pi.applicationInfo.theme;
+        copy.metaData = pi.applicationInfo.metaData == null ? null : new android.os.Bundle(pi.applicationInfo.metaData);
         copy.splitSourceDirs = copy.splitPublicSourceDirs = null;
         return copy;
+    }
+
+    static android.content.pm.ActivityInfo guestActivityInfo(android.content.ComponentName cn) throws Exception {
+        android.content.pm.PackageInfo pi = guestPackages.get(cn.getPackageName());
+        if (pi == null) return null;
+        if (pi.activities != null) for (android.content.pm.ActivityInfo declaration : pi.activities) {
+            if (!cn.getClassName().equals(declaration.name)) continue;
+            android.content.pm.ActivityInfo result = new android.content.pm.ActivityInfo(declaration);
+            android.content.pm.ApplicationInfo identity = null;
+            try {
+                Object pm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
+                identity = (android.content.pm.ApplicationInfo)Class.forName("android.content.pm.IPackageManager")
+                        .getMethod("getApplicationInfo", String.class, long.class, int.class)
+                        .invoke(pm, pi.packageName, 0L, 0);
+            } catch (ReflectiveOperationException ignored) {}
+            if (identity == null) {
+                identity = new android.content.pm.ApplicationInfo(pi.applicationInfo);
+                identity.uid = android.system.Os.stat(pi.applicationInfo.sourceDir).st_uid;
+                if (identity.uid < 0) throw new IllegalStateException("Missing runtime UID");
+            }
+            result.applicationInfo = guestApk(identity);
+            System.out.println("GuestManifest resolved " + cn.flattenToShortString());
+            return result;
+        }
+        throw new android.content.pm.PackageManager.NameNotFoundException(cn.flattenToShortString());
     }
     static volatile Object gGuestActivity;
     static volatile Object gGuestDecor;
@@ -1913,14 +1956,8 @@ public class SystemServerProbe {
             final boolean switchingGuestActivity = gGuestActivity != null;
             gGuestFinishRequested = false;
             gGuestFinishAffinity = false;
-            if (switchingGuestActivity) gGuestTransitionInProgress = true;
-            if (switchingGuestActivity && previousIntent != null && !inPop) {
-                if (gGuestBackStack.size() > 24) gGuestBackStack.pollFirst();
-                gGuestBackStack.addLast(previousIntent);
-            }
-            if (switchingGuestActivity) closeGuestActivity(false, false);
-            Object actInfoObj = null;
-            try { actInfoObj = ipmCls.getMethod("getActivityInfo", android.content.ComponentName.class, long.class, int.class).invoke(pm, cn, 0L, 0); } catch (Throwable ta) { System.out.println("SystemServerProbe: GuestLaunch getActivityInfo FAIL " + ta); }
+            Object actInfoObj = guestActivityInfo(cn);
+            if (actInfoObj == null) try { actInfoObj = ipmCls.getMethod("getActivityInfo", android.content.ComponentName.class, long.class, int.class).invoke(pm, cn, 0L, 0); } catch (Throwable ta) { System.out.println("SystemServerProbe: GuestLaunch getActivityInfo FAIL " + ta); }
             if (actInfoObj == null && gLauncherActivity instanceof android.content.Context) {
                 try { actInfoObj = ((android.content.Context) gLauncherActivity).getPackageManager().getActivityInfo(cn, 0); } catch (Throwable ta2) { System.out.println("SystemServerProbe: GuestLaunch host getActivityInfo FAIL " + ta2); }
             }
@@ -1954,6 +1991,12 @@ public class SystemServerProbe {
             try { setField(appInfo, "deviceProtectedDataDir", appData.getAbsolutePath()); } catch (Throwable ig) {}
             String apkPath = (String) getField(appInfo, "sourceDir");
             if (apkPath == null || apkPath.isEmpty()) { System.out.println("SystemServerProbe: GuestLaunch no sourceDir pkg=" + pkg); return false; }
+            if (switchingGuestActivity) gGuestTransitionInProgress = true;
+            if (switchingGuestActivity && previousIntent != null && !inPop) {
+                if (gGuestBackStack.size() > 24) gGuestBackStack.pollFirst();
+                gGuestBackStack.addLast(previousIntent);
+            }
+            if (switchingGuestActivity) closeGuestActivity(false, false);
             // Load (or reuse) Application for this package
             android.app.Application app = null;
             Object loadedApk = null;
@@ -2990,7 +3033,8 @@ public class SystemServerProbe {
             Object actInfo = null;
             try {
                 Object cn = Class.forName("android.content.ComponentName").getConstructor(String.class, String.class).newInstance("com.android.launcher3", actName);
-                actInfo = ipmCls.getMethod("getActivityInfo", Class.forName("android.content.ComponentName"), long.class, int.class).invoke(pm, cn, 0L, 0);
+                actInfo = guestActivityInfo((android.content.ComponentName) cn);
+                if (actInfo == null) actInfo = ipmCls.getMethod("getActivityInfo", Class.forName("android.content.ComponentName"), long.class, int.class).invoke(pm, cn, 0L, 0);
             } catch (Throwable ta) { System.out.println("SystemServerProbe: Launcher3 getActivityInfo FAIL " + ta); }
             if (actInfo == null) {
                 android.content.pm.ActivityInfo ai2 = new android.content.pm.ActivityInfo();

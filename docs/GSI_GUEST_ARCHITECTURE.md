@@ -55,7 +55,10 @@ necessary. The service payload alone cannot boot an arbitrary GSI.
 The same build takes SystemUI, Launcher3QuickStep and Settings from
 `system/system_ext/priv-app` and Jelly from `system/product/app`. The app
 stages read-only copies under `files/guest-apks/<lastUpdateTime>`.
-The helper uses these paths for code and resources. Package lookup,
-activity declarations and overlay metadata still come from the running
-package manager. A device without matching package records needs a guest
-package index before it can launch these applications.
+The helper reads each archive with PackageManager.getPackageArchiveInfo
+before starting SystemUI and checks its package name. Explicit activity
+launches use the archive declarations, including aliases and themes.
+The runtime retains package manager identities and resource overlays.
+Implicit intent resolution, launcher enumeration and bootstrap application
+records still require the running package manager. This index does not
+install packages on the phone.
