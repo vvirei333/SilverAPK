@@ -36,3 +36,16 @@ iDroid's key architectural property is that guest processes have guest-owned ker
 ## iDroid reference
 
 The upstream architecture document is <https://github.com/tiann/iDroid/blob/main/docs/architecture.md>. The reusable lessons are the guest supervisor, shared guest state, narrow host links, input/display ownership, and explicit hardware capability boundaries. iDroid replaces XNU with `ikernel` and runs iOS processes on Linux; WerewolfOS must instead preserve Android's own framework and adapt its dependencies on the host Android kernel and services.
+
+## Building the crDroid service payload
+
+Run `./gradlew :app:assembleDebug -PgsiRoot=/path/to/gsi-root`. The default root is
+`../../gsi-root` relative to the repository. Use the extracted Android 16 crDroid
+image with `system/framework/services.jar` (three DEX files) and
+`system/framework/org.lineageos.platform.jar`. Gradle packages both jars and
+the two secondary DEX files required by the helper. NativeRuntime stages them
+in private read-only files before starting app_process64 on each boot.
+
+The host still supplies ART, boot classes, APEX libraries, native services and
+system APK paths. Matching the guest payload to the host framework remains
+necessary. The service payload alone cannot boot an arbitrary GSI.

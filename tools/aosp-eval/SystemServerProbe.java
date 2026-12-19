@@ -1187,7 +1187,7 @@ public class SystemServerProbe {
                 ClassLoader patchCl = new dalvik.system.DexClassLoader(patchDex, patchOpt.getAbsolutePath(), null, ClassLoader.getSystemClassLoader());
                 String suiPatchDex = System.getenv("ANDROID_DATA") + "/sui_patch.dex";
                 if (!new java.io.File(suiPatchDex).isFile()) suiPatchDex = apkPath;
-                ClassLoader suiCl = new SuiClassLoader(suiPatchDex + ":" + apkPath + ":/system/framework/org.lineageos.platform.jar", patchCl);
+                ClassLoader suiCl = new SuiClassLoader(suiPatchDex + ":" + apkPath + ":" + System.getenv("ANDROID_DATA") + "/guest-framework/org.lineageos.platform.jar", patchCl);
                 java.lang.reflect.Field clF = findFieldRecursive(loadedApk, "mClassLoader");
                 if (clF != null) clF.set(loadedApk, suiCl);
                 try {
@@ -2919,7 +2919,7 @@ public class SystemServerProbe {
             } catch (Throwable tp) { System.out.println("SystemServerProbe: Launcher3 parent CL FAIL " + tp); }
             StringBuilder cp = new StringBuilder(apkPath);
             if (suiApk != null) cp.append(':').append(suiApk);
-            cp.append(":/system/framework/org.lineageos.platform.jar");
+            cp.append(":" + System.getenv("ANDROID_DATA") + "/guest-framework/org.lineageos.platform.jar");
             java.io.File lopt = new java.io.File(data + "/dalvik-cache-launcher");
             lopt.mkdirs();
             ClassLoader lcl = new SuiClassLoader(cp.toString(), parent);

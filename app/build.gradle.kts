@@ -60,3 +60,20 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
+
+// Supply -PgsiRoot=/path/to/gsi-root for a standalone service payload.
+val guestRoot = rootProject.file(providers.gradleProperty("gsiRoot").orElse("../../gsi-root").get())
+val guestAssets = layout.buildDirectory.dir("generated/guestAssets")
+val packageGuestFramework by tasks.registering(Sync::class) {
+    val framework = guestRoot.resolve("system/framework")
+    val services = framework.resolve("services.jar")
+    val platform = framework.resolve("org.lineageos.platform.jar")
+    into(guestAssets)
+    into("silver/framework") {
+        from(services, platform)
+        from(zipTree(services)) { include("classes2.dex", "classes3.dex") }
+    }
+    doFirst { require(platform.isFile) { "Missing $platform. Set -PgsiRoot to the extracted crDroid root." } }
+}
+android.sourceSets.getByName("main").assets.srcDir(guestAssets.get().asFile)
+tasks.named("preBuild").configure { dependsOn(packageGuestFramework) }

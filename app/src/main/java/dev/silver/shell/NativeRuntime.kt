@@ -11,7 +11,6 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipFile
 
 /**
  * Native, no-VM Silver runtime host.
@@ -268,26 +267,20 @@ object NativeRuntime {
         if (readOnly) target.setWritable(false, false)
     }
 
-    private fun ensureAospServicesDex(context: Context, dir: File) {
-        val names = listOf("classes2.dex" to "services_classes2.dex", "classes3.dex" to "services_classes3.dex")
-        val need = names.any { (_, outName) -> !File(dir, outName).isFile }
-        if (!need) return
-        val jar = File("/system/framework/services.jar")
-        ZipFile(jar).use { zip ->
-            names.forEach { (entryName, outName) ->
-                val entry = zip.getEntry(entryName) ?: error("services.jar missing $entryName")
-                val target = File(dir, outName)
-                val part = File(dir, "$outName.part")
-                zip.getInputStream(entry).use { input ->
-                    part.outputStream().use { output -> input.copyTo(output) }
-                }
-                if (target.exists()) {
-                    target.setWritable(true, true)
-                    target.delete()
-                }
-                if (!part.renameTo(target)) error("cannot stage $outName")
+    private fun stageGuestFramework(context: Context): File {
+        val dir = File(context.filesDir, "guest-framework").apply { mkdirs() }
+        for (name in listOf("services.jar", "classes2.dex", "classes3.dex", "org.lineageos.platform.jar")) {
+            val target = File(dir, name)
+            val part = File(dir, "$name.part")
+            part.delete()
+            part.outputStream().use { out ->
+                check(part.setReadOnly())
+                context.assets.open("$ASSET_DIR/framework/$name").use { it.copyTo(out) }
             }
+            check(part.renameTo(target)) { "Cannot publish guest $name" }
         }
+        append("aosp: crDroid services and Lineage platform staged from APK")
+        return dir
     }
 
     /** Stages and starts the real AOSP SystemServer/SystemUI stack in the app
@@ -315,11 +308,7 @@ object NativeRuntime {
                 stageAospFile(context, "sui_patch.dex", File(files, "sui_patch.dex"))
                 stageAospFile(context, "local_bootstrap_stubs.dex", File(files, "local_bootstrap_stubs.dex"))
                 stageAospFile(context, "libsilver_aosp_stubs.so", File(files, "libsilver_aosp_stubs.so"))
-                ensureAospServicesDex(context, files)
-                File(files, "services_classes2.dex").setReadable(true, false)
-                File(files, "services_classes3.dex").setReadable(true, false)
-                File(files, "services_classes2.dex").setWritable(false, false)
-                File(files, "services_classes3.dex").setWritable(false, false)
+                val framework = stageGuestFramework(context)
                 runCatching {
                     val display = File(files, "root/dev/display")
                     display.parentFile?.mkdirs()
@@ -330,10 +319,10 @@ object NativeRuntime {
                 }
                 val cp = listOf(
                     "${files.absolutePath}/system_server_probe.dex",
-                    "/system/framework/services.jar",
-                    "${files.absolutePath}/services_classes2.dex",
-                    "${files.absolutePath}/services_classes3.dex",
-                    "/system/framework/org.lineageos.platform.jar",
+                    "$framework/services.jar",
+                    "$framework/classes2.dex",
+                    "$framework/classes3.dex",
+                    "$framework/org.lineageos.platform.jar",
                     "/apex/com.android.configinfrastructure/javalib/service-configinfrastructure.jar",
                     "/apex/com.android.configinfrastructure/javalib/framework-configinfrastructure.jar",
                     "/apex/com.android.art/javalib/service-art.jar",
