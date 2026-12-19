@@ -6506,6 +6506,22 @@ public class SystemServerProbe {
                     if (n.equals("getIdmapPath")) return "/data/local/tmp/silver-no-idmap";
                     if (java.util.List.class.isAssignableFrom(m.getReturnType())) return new java.util.ArrayList<>();
                 }
+                if (ifaceName.equals("android.net.ITetheringConnector") && n.equals("isTetheringSupported")) {
+                    // This guest has host-network forwarding but no hotspot/USB tether interfaces.
+                    // Return the ordinary unsupported code instead of letting the host UID's
+                    // TETHER_PRIVILEGED check escape as an exception into Settings/SystemUI.
+                    if (a != null && a.length > 0) {
+                        Object listener = a[a.length - 1];
+                        try {
+                            Method result = m.getParameterTypes()[m.getParameterCount() - 1]
+                                    .getMethod("onResult", int.class);
+                            result.invoke(listener, Integer.valueOf(3)); // TETHER_ERROR_UNSUPPORTED
+                        } catch (Throwable t) {
+                            System.out.println("SystemServerProbe: fake tethering result callback FAIL " + t);
+                        }
+                    }
+                    return null;
+                }
                 if (ifaceName.equals("com.android.internal.telephony.ICarrierConfigLoader") && m.getReturnType().getName().equals("android.os.PersistableBundle")) {
                     return new android.os.PersistableBundle();
                 }
@@ -7110,6 +7126,7 @@ public class SystemServerProbe {
     }
     static IBinder wrapInputService(IBinder realBinder) {
         try {
+            installSysfsNodeMonitorPathGuard(realBinder);
             ClassLoader cl = Class.forName("android.hardware.input.InputManager").getClassLoader();
             Class<?> iface = Class.forName("android.hardware.input.IInputManager", true, cl);
             Class<?> stub = Class.forName("android.hardware.input.IInputManager$Stub", true, cl);
@@ -7119,6 +7136,10 @@ public class SystemServerProbe {
             Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
                 String name = m.getName();
                 if (name.equals("asBinder")) return holder[0];
+                // Host input devices are mirrored into the guest without their physical lights.
+                // InputDevice.getLightsManager().getLights() must therefore see an empty list,
+                // not the null returned by the host-backed bridge for unsupported light HALs.
+                if (name.equals("getLights")) return java.util.Collections.emptyList();
                 try { return m.invoke(real, a); }
                 catch (java.lang.reflect.InvocationTargetException ite) {
                     Throwable c = ite.getCause();
@@ -7152,6 +7173,37 @@ public class SystemServerProbe {
         } catch (Throwable t) {
             System.out.println("SystemServerProbe: wrap input service FAIL " + t);
             return realBinder;
+        }
+    }
+    static volatile boolean gSysfsPathGuardLogged = false;
+    static void installSysfsNodeMonitorPathGuard(Object inputService) {
+        try {
+            Object monitor = getFieldRecursive(inputService, "mSysfsNodeMonitor");
+            if (monitor == null) return;
+            java.lang.reflect.Field nativeField = findFieldRecursive(monitor, "mNative");
+            if (nativeField == null) return;
+            nativeField.setAccessible(true);
+            Object realNative = nativeField.get(monitor);
+            if (realNative == null) return;
+            Class<?> nativeIface = Class.forName("com.android.server.input.NativeInputManagerService");
+            Object guardedNative = Proxy.newProxyInstance(nativeIface.getClassLoader(), new Class<?>[]{nativeIface}, (p, m, a) -> {
+                try {
+                    Object value = m.invoke(realNative, a);
+                    if (m.getName().equals("getSysfsRootPath") && value instanceof String && ((String) value).isEmpty()) {
+                        if (!gSysfsPathGuardLogged) {
+                            gSysfsPathGuardLogged = true;
+                            System.out.println("SystemServerProbe: empty input sysfs path treated as absent for guest device "
+                                    + (a != null && a.length > 0 ? a[0] : "?"));
+                        }
+                        return null;
+                    }
+                    return value;
+                } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+            });
+            nativeField.set(monitor, guardedNative);
+            System.out.println("SystemServerProbe: guarded SysfsNodeMonitor against empty guest sysfs paths");
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: SysfsNodeMonitor guard unavailable " + t);
         }
     }
     static IBinder wrapWifiService(IBinder realBinder) {
@@ -8039,6 +8091,19 @@ public class SystemServerProbe {
         } catch (Throwable t) {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("SystemServerProbe: fake network_management FAIL " + c);
+        }
+        try {
+            ClassLoader connLoader = gApexLoaders.get("/apex/com.android.tethering/javalib/service-connectivity.jar");
+            if (connLoader == null) connLoader = SystemServerProbe.class.getClassLoader();
+            Class<?> tetherIface = Class.forName("android.net.ITetheringConnector", true, connLoader);
+            IBinder tetherBinder = makeLocalDual(tetherIface, tetherIface.getName());
+            Method addSvcTether = sm.getMethod("addService", String.class, IBinder.class);
+            addSvcTether.setAccessible(true);
+            addSvcTether.invoke(null, "tethering", tetherBinder);
+            System.out.println("SystemServerProbe: published fake tethering service (unsupported; no guest hotspot interface)");
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: fake tethering FAIL " + c);
         }
         try {
             ClassLoader connLoader = gApexLoaders.get("/apex/com.android.tethering/javalib/service-connectivity.jar");
