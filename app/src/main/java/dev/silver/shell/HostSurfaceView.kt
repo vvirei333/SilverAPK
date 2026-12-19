@@ -2195,6 +2195,77 @@ class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Ca
         }
     }
 
+    // Two reserved words in the input ring header hold editor generation and input type.
+    private var editorGeneration = 0
+    private val pollEditor = object : Runnable {
+        override fun run() {
+            if (!isAttachedToWindow) return
+            val generation = shared?.getInt(INPUT_OFF + 8) ?: 0
+            if (hasWindowFocus() && generation != editorGeneration) {
+                editorGeneration = generation
+                val imm = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                if (generation == 0) {
+                    imm?.hideSoftInputFromWindow(windowToken, 0)
+                } else {
+                    isFocusableInTouchMode = true
+                    requestFocus()
+                    imm?.restartInput(this@HostSurfaceView)
+                    imm?.showSoftInput(this@HostSurfaceView, 0)
+                }
+            }
+            postDelayed(this, 80)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        post(pollEditor)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(pollEditor)
+        editorGeneration = 0
+        super.onDetachedFromWindow()
+    }
+
+    override fun onCheckIsTextEditor() = editorGeneration != 0
+
+    override fun onCreateInputConnection(info: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? {
+        val generation = editorGeneration
+        if (generation == 0) return null
+        info.inputType = shared?.getInt(INPUT_OFF + 12)?.takeIf { it != 0 } ?: android.text.InputType.TYPE_CLASS_TEXT
+        info.imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        return object : android.view.inputmethod.BaseInputConnection(this, true) {
+            private fun send(type: Int, values: IntArray, arg: Int = 0): Boolean = synchronized(lock) {
+                val buf = shared ?: return false
+                if (generation != editorGeneration || generation != buf.getInt(INPUT_OFF + 8)) return false
+                var head = buf.getInt(INPUT_OFF)
+                val free = (buf.getInt(INPUT_OFF + 4) - head - 1 + INPUT_EVENTS) % INPUT_EVENTS
+                if (values.size > free) return false
+                for (value in values) {
+                    val off = INPUT_DATA + head * INPUT_EVENT_SIZE
+                    buf.putInt(off, type)
+                    buf.putInt(off + 4, value)
+                    buf.putInt(off + 8, arg)
+                    buf.putInt(off + 12, generation)
+                    head = (head + 1) % INPUT_EVENTS
+                }
+                buf.putInt(INPUT_OFF, head)
+                true
+            }
+            override fun commitText(text: CharSequence?, newCursorPosition: Int) =
+                send(20, (text ?: "").toString().codePoints().toArray() + -1, newCursorPosition)
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int) =
+                send(24, (text ?: "").toString().codePoints().toArray() + -1, newCursorPosition)
+            override fun finishComposingText() = send(25, intArrayOf(0))
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) =
+                send(21, intArrayOf(beforeLength), afterLength)
+            override fun performEditorAction(actionCode: Int) = send(22, intArrayOf(actionCode))
+            override fun sendKeyEvent(event: android.view.KeyEvent) = send(23, intArrayOf(event.keyCode), event.action)
+        }
+    }
+
     private fun enqueueTouch(type: Int, x: Float, y: Float, pressure: Float) {
         lastTouchX = x
         lastTouchY = y

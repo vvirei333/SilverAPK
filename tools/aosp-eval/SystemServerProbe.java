@@ -2307,6 +2307,7 @@ public class SystemServerProbe {
         Object decor = gGuestDecor;
         if (act == null) return;
         System.out.println("SystemServerProbe: GuestLaunch close " + gGuestPkg + " activity=" + (act == null ? "null" : act.getClass().getSimpleName()));
+        selectEditor(null);
         gGuestActivity = null;
         gGuestDecor = null;
         gGuestAnimStarted = false;
@@ -2661,7 +2662,7 @@ public class SystemServerProbe {
         android.view.MotionEvent ev = android.view.MotionEvent.obtain(now - (up ? 60L : 0L), now, action, x, y, 0);
         ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
         if (!up) { gInputTarget = target; gInputDownTime = now; gInputLastX = x; gInputLastY = y; gInputDownX = x; gInputDownY = y; gInputDownShadeExpanded = isShadeExpanded(); }
-        boolean h = target.dispatchTouchEvent(ev);
+        boolean h = dispatchGuestTouch(target, ev);
         ev.recycle();
         if (up) {
             gInputLastX = x; gInputLastY = y;
@@ -3320,6 +3321,7 @@ public class SystemServerProbe {
             if (gMirrorRaf.length() < MIRROR_FILE_SIZE) gMirrorRaf.setLength(MIRROR_FILE_SIZE);
             gMirrorBuf = gMirrorRaf.getChannel().map(java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, MIRROR_FILE_SIZE);
             gMirrorBuf.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            gMirrorBuf.putInt(0x80008, 0);
             if (gMirrorBuf.getInt(MIRROR_MAGIC_OFF) != MIRROR_MAGIC || gMirrorBuf.getInt(MIRROR_VER_OFF) != MIRROR_VERSION) {
                 gMirrorBuf.putInt(MIRROR_MAGIC_OFF, MIRROR_MAGIC);
                 gMirrorBuf.putInt(MIRROR_VER_OFF, MIRROR_VERSION);
@@ -4685,7 +4687,67 @@ public class SystemServerProbe {
         } catch (Throwable ig) {}
         return null;
     }
+    static android.view.View activeDialog() {
+        try {
+            Class<?> cls = Class.forName("android.view.WindowManagerGlobal");
+            Object global = cls.getMethod("getInstance").invoke(null);
+            java.util.List views = (java.util.List)getFieldRecursive(global, "mViews");
+            for (int i = views.size()-1; i >= 0; --i) {
+                android.view.View v = (android.view.View)views.get(i);
+                if (!v.isShown() || !v.isAttachedToWindow()) continue;
+                Object w = getFieldRecursive(v, "mWindow");
+                if (w instanceof android.view.Window && ((android.view.Window)w).getCallback() instanceof android.app.Dialog)
+                    return v;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    static android.view.View editor;
+    static android.view.inputmethod.InputConnection connection;
+    static final StringBuilder editTextBuffer = new StringBuilder();
+    static int editorId = (int)android.os.SystemClock.elapsedRealtime();
+    static void selectEditor(android.view.View root) {
+        android.view.View v = root == null ? null : root.findFocus();
+        if (v == null || !v.isShown() || !v.onCheckIsTextEditor()) v = null;
+        if (v == null && editor == null) return;
+        if (connection != null) connection.finishComposingText();
+        editTextBuffer.setLength(0);
+        editor = v;
+        android.view.inputmethod.EditorInfo info = new android.view.inputmethod.EditorInfo();
+        connection = v == null ? null : v.onCreateInputConnection(info);
+        gMirrorBuf.putInt(0x8000c, info.inputType);
+        gMirrorBuf.putInt(0x80008, connection == null ? 0 : ++editorId);
+    }
+    static void editGuest(int type, int value, int arg, int session) {
+        if (connection == null || session != editorId || editor == null) return;
+        if (!editor.isShown() || !editor.isFocused()) { selectEditor(null); return; }
+        switch (type) {
+            case 20: case 24:
+                if (value != -1) { editTextBuffer.appendCodePoint(value); break; }
+                String text = editTextBuffer.toString();
+                editTextBuffer.setLength(0);
+                if (type == 20) connection.commitText(text, arg);
+                else connection.setComposingText(text, arg);
+                break;
+            case 25: connection.finishComposingText(); break;
+            case 21: connection.deleteSurroundingText(value, arg); break;
+            case 22: connection.performEditorAction(value); break;
+            case 23: connection.sendKeyEvent(new android.view.KeyEvent(arg, value)); break;
+        }
+    }
+    static boolean dispatchGuestTouch(android.view.View target, android.view.MotionEvent ev) {
+        int[] location = new int[2];
+        target.getLocationOnScreen(location);
+        ev.offsetLocation(-location[0], -location[1]);
+        boolean handled = target.dispatchTouchEvent(ev);
+        if (ev.getActionMasked() == android.view.MotionEvent.ACTION_UP)
+            target.post(() -> { try { selectEditor(target); } catch (Exception e) { System.out.println("Guest editor unavailable " + e.getClass()); } });
+        return handled;
+    }
     static android.view.View chooseHostInputTarget(int x, int y) {
+        android.view.View dialog = activeDialog();
+        if (dialog != null) return dialog;
         android.view.View shade = mirrorFindRootView("NotificationShade");
         android.view.View status = mirrorFindRootView("StatusBar");
         android.view.View launcher = mirrorFindRootView("Launcher3");
@@ -4866,7 +4928,8 @@ public class SystemServerProbe {
                 long now = android.os.SystemClock.uptimeMillis();
                 try {
                     if (type >= 10) {
-                        if (type == 10) guestNavBack();
+                        if (type >= 20) editGuest(type, x, y, pressure);
+                        else if (type == 10) guestNavBack();
                         else if (type == 11) guestNavHome();
                         else if (type == 12) guestNavRecents();
                         else if (type == 13) guestVolumeUp();
@@ -4883,7 +4946,7 @@ public class SystemServerProbe {
                         if (gInputTarget != null) {
                             android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0);
                             ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
-                            boolean h = gInputTarget.dispatchTouchEvent(ev);
+                            boolean h = dispatchGuestTouch(gInputTarget, ev);
                             ev.recycle();
                             System.out.println("SystemServerProbe: HostInput DOWN x=" + x + " y=" + y + " target=" + gInputTarget.getClass().getSimpleName() + " handled=" + h + " focus=" + gInputTarget.hasWindowFocus());
                         } else {
@@ -4892,13 +4955,13 @@ public class SystemServerProbe {
                     } else if (type == 1 && gInputTarget != null) {
                         android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_MOVE, x, y, 0);
                         ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
-                        gInputTarget.dispatchTouchEvent(ev);
+                        dispatchGuestTouch(gInputTarget, ev);
                         ev.recycle();
                         gInputLastX = x; gInputLastY = y;
                     } else if (type == 2 && gInputTarget != null) {
                         android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_UP, gInputLastX, gInputLastY, 0);
                         ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
-                        boolean h = gInputTarget.dispatchTouchEvent(ev);
+                        boolean h = dispatchGuestTouch(gInputTarget, ev);
                         ev.recycle();
                         System.out.println("SystemServerProbe: HostInput UP x=" + gInputLastX + " y=" + gInputLastY + " target=" + gInputTarget.getClass().getSimpleName() + " handled=" + h + " dur=" + (now - gInputDownTime) + "ms");
                         boolean tapOnLauncher = (gInputTarget == gLauncherDecor) && gGuestActivity == null;
@@ -4908,6 +4971,7 @@ public class SystemServerProbe {
                         if (tapOnLauncher && Math.abs(gdx) < 40 && Math.abs(gdy) < 40 && (now - gInputDownTime) < 700L) {
                             try { tryGuestLaunchOnTap(gInputLastX, gInputLastY); } catch (Throwable tl) { System.out.println("SystemServerProbe: GuestLaunch tap outer FAIL " + tl); }
                         }
+                        if (activeDialog() != null) continue;
                         boolean vertical = Math.abs(gdy) * 2 > Math.abs(gdx);
                         if (!gInputDownShadeExpanded) {
                             String lst0 = gInputDownLauncherState == null ? "" : gInputDownLauncherState;
