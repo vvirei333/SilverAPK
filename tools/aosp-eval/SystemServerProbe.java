@@ -1451,19 +1451,19 @@ public class SystemServerProbe {
     // component is launched as the next in-process guest activity; BACK walks the recorded history.
     public static class GuestInstrumentation extends android.app.Instrumentation {
         @Override public ActivityResult execStartActivity(android.content.Context who, android.os.IBinder contextThread, android.os.IBinder token, android.app.Activity target, android.content.Intent intent, int requestCode, android.os.Bundle options) {
-            if (guestStartActivity(who, intent)) return new ActivityResult(0, null);
+            if (guestStartActivity(who, intent)) return null;
             return super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
         }
         @Override public ActivityResult execStartActivity(android.content.Context who, android.os.IBinder contextThread, android.os.IBinder token, android.app.Activity target, android.content.Intent intent, int requestCode, android.os.Bundle options, boolean ignoreTargetSecurity, int userId) {
-            if (guestStartActivity(who, intent)) return new ActivityResult(0, null);
+            if (guestStartActivity(who, intent)) return null;
             return super.execStartActivity(who, contextThread, token, target, intent, requestCode, options, ignoreTargetSecurity, userId);
         }
         @Override public ActivityResult execStartActivity(android.content.Context who, android.os.IBinder contextThread, android.os.IBinder token, String target, android.content.Intent intent, int requestCode, android.os.Bundle options) {
-            if (guestStartActivity(who, intent)) return new ActivityResult(0, null);
+            if (guestStartActivity(who, intent)) return null;
             return super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
         }
         @Override public ActivityResult execStartActivity(android.content.Context who, android.os.IBinder contextThread, android.os.IBinder token, String target, android.content.Intent intent, int requestCode, android.os.Bundle options, android.os.UserHandle user) {
-            if (guestStartActivity(who, intent)) return new ActivityResult(0, null);
+            if (guestStartActivity(who, intent)) return null;
             return super.execStartActivity(who, contextThread, token, target, intent, requestCode, options, user);
         }
     }
@@ -1809,6 +1809,9 @@ public class SystemServerProbe {
                     if (f0.getType() == android.os.IBinder.class) { f0.setAccessible(true); f0.set(rec, token); }
                 }
                 java.lang.reflect.Field actF = findFieldRecursive2(acrCls, "activity"); actF.setAccessible(true); actF.set(rec, activity);
+                try { java.lang.reflect.Field aif = findFieldRecursive2(acrCls, "activityInfo"); if (aif != null) { aif.setAccessible(true); aif.set(rec, actInfo); } } catch (Throwable ig) {}
+                try { java.lang.reflect.Field intf = findFieldRecursive2(acrCls, "intent"); if (intf != null) { intf.setAccessible(true); intf.set(rec, intent); } } catch (Throwable ig) {}
+                try { java.lang.reflect.Field pkf = findFieldRecursive2(acrCls, "packageInfo"); if (pkf != null) { pkf.setAccessible(true); pkf.set(rec, loadedApk); } } catch (Throwable ig) {}
                 java.lang.reflect.Field actsF = findFieldRecursive2(atCls, "mActivities"); actsF.setAccessible(true);
                 ((java.util.Map) actsF.get(at)).put(token, rec);
                 System.out.println("SystemServerProbe: GuestLaunch client record registered");
@@ -5728,6 +5731,43 @@ public class SystemServerProbe {
             return realBinder;
         }
     }
+    static Object gWrappedActivityClientController;
+    static Object wrapActivityClientController(Object real) {
+        if (gWrappedActivityClientController != null) return gWrappedActivityClientController;
+        try {
+            Class<?> iface = Class.forName("android.app.IActivityClientController");
+            ClassLoader cl = iface.getClassLoader();
+            if (cl == null) cl = ClassLoader.getSystemClassLoader();
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+                String n = m.getName();
+                if (n.startsWith("activity") || n.startsWith("finish") || n.equals("moveActivityTaskToBack")
+                        || n.equals("navigateUpTo") || n.equals("dismissKeyguard") || n.equals("enterPictureInPictureMode")
+                        || n.equals("setPictureInPictureParams") || n.equals("overridePendingTransition")
+                        || n.equals("overrideActivityTransition") || n.equals("convertToTranslucent")
+                        || n.equals("convertFromTranslucent") || n.equals("setImmersive") || n.equals("isImmersive")
+                        || n.equals("isTopOfTask") || n.equals("setRequestedOrientation") || n.equals("getRequestedOrientation")
+                        || n.equals("setInheritShowWhenLocked") || n.equals("setAllowCrossUidActivitySwitchFromBelow")
+                        || n.equals("reportActivityFullyDrawn") || n.equals("reportSizeConfigurations")
+                        || n.equals("reportSplashScreenAttached") || n.equals("setActivityRecordInputSinkEnabled")
+                        || n.equals("setForceSendResultForMediaProjection") || n.equals("setHandoffEnabled")
+                        || n.equals("registerRemoteAnimations") || n.equals("releaseActivityInstance")) {
+                    if (n.equals("finishActivity") || n.equals("finishActivityAffinity") || n.equals("finishSubActivity"))
+                        System.out.println("SystemServerProbe: ActivityClient." + n + " intercepted (synthetic activity token)");
+                    Class<?> rt = m.getReturnType();
+                    if (rt == boolean.class) return Boolean.FALSE;
+                    if (rt == int.class) return Integer.valueOf(0);
+                    if (rt == long.class) return Long.valueOf(0L);
+                    return null;
+                }
+                try { return m.invoke(real, a); }
+                catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                catch (Throwable t) { throw new java.lang.reflect.UndeclaredThrowableException(t); }
+            });
+            gWrappedActivityClientController = proxy;
+            System.out.println("SystemServerProbe: wrapped IActivityClientController");
+            return proxy;
+        } catch (Throwable t) { System.out.println("SystemServerProbe: wrap IActivityClientController FAIL " + t); return real; }
+    }
     static IBinder wrapActivityTaskService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.app.ActivityTaskManager").getClassLoader();
@@ -5759,6 +5799,16 @@ public class SystemServerProbe {
                         if (m.getReturnType() == boolean.class) return Boolean.FALSE;
                         if (m.getReturnType() == void.class) return null;
                     }
+                }
+                if (name.equals("getActivityClientController")) {
+                    try {
+                        Object r = m.invoke(real, a);
+                        return r == null ? null : wrapActivityClientController(r);
+                    } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                    catch (Throwable t) { throw new java.lang.reflect.UndeclaredThrowableException(t); }
+                }
+                if (name.equals("finishActivity") || name.equals("finishActivityAffinity")) {
+                    System.out.println("SystemServerProbe: ATMS " + name + " (delegated)");
                 }
                 boolean log = name.contains("startActivity") || name.contains("startTask") || name.contains("attachApplication");
                 if (log) {
@@ -5807,11 +5857,45 @@ public class SystemServerProbe {
             final Object[] holder = new Object[1];
             Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
                 String name = m.getName();
+                if (name.startsWith("startActivit") && a != null) {
+                    android.content.Intent in = null;
+                    for (Object o : a) {
+                        if (o instanceof android.content.Intent) { in = (android.content.Intent) o; break; }
+                        if (o instanceof android.content.Intent[]) {
+                            android.content.Intent[] arr = (android.content.Intent[]) o;
+                            if (arr != null && arr.length > 0 && arr[0] != null) { in = arr[0]; break; }
+                        }
+                    }
+                    if (in != null) {
+                        System.out.println("SystemServerProbe: AMS intercept " + name + " intent=" + in + " comp=" + in.getComponent());
+                        boolean ok = launchGuestActivity(in.getComponent() != null ? in.getComponent().flattenToShortString() : null, in);
+                        if (m.getReturnType() == int.class) return Integer.valueOf(ok ? 0 : -1);
+                        if (m.getReturnType() == boolean.class) return Boolean.valueOf(ok);
+                        if (m.getReturnType() == void.class) return null;
+                    } else {
+                        if (m.getReturnType() == int.class) return Integer.valueOf(0);
+                        if (m.getReturnType() == boolean.class) return Boolean.FALSE;
+                        if (m.getReturnType() == void.class) return null;
+                    }
+                }
+                if (name.equals("finishActivity") || name.equals("finishActivityAffinity")) {
+                    System.out.println("SystemServerProbe: AMS " + name + " (no-op)");
+                    if (m.getReturnType() == boolean.class) return Boolean.TRUE;
+                    if (m.getReturnType() == int.class) return Integer.valueOf(0);
+                    if (m.getReturnType() == void.class) return null;
+                }
                 if (m.getReturnType() == int.class && name.contains("Permission") && (name.startsWith("check") || name.startsWith("Check"))) {
                     return Integer.valueOf(0);
                 }
                 if (name.equals("asBinder")) return holder[0];
                 if (name.equals("setActivityLocusContext")) return null;
+                if (name.equals("refContentProvider")) {
+                    System.out.println("SystemServerProbe: AMS refContentProvider(null connection) -> true");
+                    return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
+                }
+                if (name.equals("decContentProvider")) {
+                    return m.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                }
                 if (name.equals("getContentProvider")) {
                     String auth = "unknown";
                     if (a != null) {
@@ -6153,6 +6237,7 @@ public class SystemServerProbe {
                 if (key.equals("activity") || key.equals("activity_task")) {
                     resetServiceSingleton("android.app.ActivityManager", "IActivityManagerSingleton");
                     resetServiceSingleton("android.app.ActivityTaskManager", "IActivityTaskManagerSingleton");
+                    resetServiceSingleton("android.app.ActivityClient", "INTERFACE_SINGLETON");
                 }
                 if (key.equals("package")) {
                     clearStaticField("android.app.ActivityThread", "sPackageManager");

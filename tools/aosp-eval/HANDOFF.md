@@ -216,3 +216,9 @@ wallpaper is blitted once on the base SurfaceView (`ensureBaseWallpaper`). Devic
 - `startActivit*` ATMS interception (commit 95c1da5) did NOT eliminate the Documentsui NPE: stress shows `resumed main looper caught NullPointerException PackageItemInfo.packageName ... ActivityThread.handleLaunchActivity` on each Documentsui launch, caught by the resume loop; FilesActivity opens fine. Still an open non-fatal issue.
 - Jelly WebView content stays blank even with internet allowed (Chromium logs `BIND_EXTERNAL_SERVICE failed, calling package not owned` in Chrome_ProcessLauncherThread). Jelly UI opens only.
 - All 16 app launches SUCCESS on 95c1da5; probe alive; Dialer `connection is null` and Calendar 2nd-round `connection is null` remain non-fatal.
+
+
+## 2026-12-19 07:23 — main-looper stability fixed
+- `GuestInstrumentation.execStartActivity` now returns `null` (was ActivityResult(0,null) which triggered ActivityThread.sendActivityResult ClientTransaction on synthetic token → handleLaunchActivity NPE).
+- Synthetic ActivityClientRecord now has activityInfo/intent/packageInfo; ATMS proxy wraps `getActivityClientController()` with `IActivityClientController` proxy that returns defaults for activity*/finish*/PiP/rotation calls on synthetic tokens; AMS proxy intercepts startActivit* and returns true for `refContentProvider`/false for `decContentProvider` (fake providers have null ContentProviderConnection; fixes Dialer/Calendar `connection is null` NPE).
+- Verified build 07:20: stress SUCCESS=21 FAIL=0 MAINFAIL=0, no resumed-main-looper exceptions; Dialer first launch, Calendar 2nd launch, Documentsui clean.
