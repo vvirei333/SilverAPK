@@ -28,6 +28,10 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewGroup
+import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.widget.FrameLayout
 import android.widget.Toast
 import android.app.Activity
 import android.os.Handler
@@ -55,9 +59,22 @@ import java.util.Locale
  * Guest -> APK frames are written straight into the mapped pixels; APK ->
  * guest touch events are queued in the mapped ring (no /sfs polling).
  */
-class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Callback {
+    // Bottom layer: black background + "hole" for the guest window tree (GPU-direct) / CPU mirror fallback.
+    private val guestSurfaceView = SurfaceView(context)
+    // Top layer (on top of the window): translucent overlay for toolbar / perf / loading / lock. Touch target.
+    private val overlaySurfaceView = SurfaceView(context)
+    private val holder: SurfaceHolder get() = overlaySurfaceView.holder
+    @Volatile private var gpuDirect = false
     private val root = File(context.filesDir, "root")
     private val sfs = File(root, "sfs").apply { mkdirs() }
+    private val gpuActiveFile = File(sfs, "gpu-active")
+    private val gpuRectFile = File(sfs, "gpu-rect")
+    @Volatile private var gpuActive = false
+    private var gpuActiveCheckNs = 0L
+    private val guestFpsFile = File(sfs, "guest-fps")
+    private var guestFpsText = ""
+    private var guestFpsReadNs = 0L
     private val deviceFile = File(File(root, "dev").apply { mkdirs() }, "display")
     private val statusFile = File(sfs, "host-surface.txt")
     private val paint = Paint()
@@ -225,7 +242,22 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     init {
-        holder.addCallback(this)
+        guestSurfaceView.holder.setFormat(PixelFormat.RGBX_8888)
+        overlaySurfaceView.setZOrderOnTop(true)
+        overlaySurfaceView.holder.setFormat(PixelFormat.TRANSLUCENT)
+        overlaySurfaceView.holder.addCallback(this)
+        addView(guestSurfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        // GPU-direct: the guest layer tree (z=-1) sits above this opaque base surface, so the
+        // GSI wallpaper is blitted here once (GPU keeps it as a buffer; no per-frame CPU work).
+        guestSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) { baseWallpaperDirty = true }
+            override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) { baseWallpaperDirty = true }
+            override fun surfaceDestroyed(h: SurfaceHolder) {}
+        })
+        addView(overlaySurfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        gpuDirect = !File(sfs, "gpu-off").exists()
+        GpuBridge.enabled = gpuDirect
+        if (gpuDirect) post { GpuBridge.init(context, this) }
         isClickable = true
         isFocusable = true
         runCatching {
@@ -238,6 +270,22 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 shared = mapped
             }
         }
+    }
+
+    @Volatile private var baseWallpaperDrawn = false
+    @Volatile private var baseWallpaperDirty = true
+
+    // Blit the wallpaper onto the base surface under the guest container layer (once per size change).
+    private fun ensureBaseWallpaper() {
+        if (!gpuDirect || !baseWallpaperDirty) return
+        baseWallpaperDirty = false
+        runCatching {
+            val h = guestSurfaceView.holder
+            if (h.surface?.isValid != true || h.surfaceFrame.width() <= 0) { baseWallpaperDirty = true; return }
+            val c = h.lockCanvas()
+            try { c.drawColor(Color.BLACK); drawGsiWallpaper(c) } finally { h.unlockCanvasAndPost(c) }
+            baseWallpaperDrawn = true
+        }.onFailure { baseWallpaperDirty = true }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -254,8 +302,20 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (!gpuDirect || guestSurfaceView.width <= 0) return
+        runCatching {
+            val loc = IntArray(2)
+            guestSurfaceView.getLocationInWindow(loc)
+            val txt = "${loc[0]} ${loc[1]} ${guestSurfaceView.width} ${guestSurfaceView.height}\n"
+            if (gpuRectFile.takeIf { it.exists() }?.readText() != txt) gpuRectFile.writeText(txt)
+        }
+    }
+
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
+        gpuActive = false
         runCatching { renderThread?.join(500) }
         renderThread = null
     }
@@ -289,6 +349,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                         }
                     }
                     frame == 0L || mirrorDirty || guestDirty || touchDirty || desktopDirty || shuttingDown ||
+                    (gpuDirect && System.nanoTime() - lastDrawNs >= 400_000_000L) ||
                         (!guestReady && !guestHalted) ||
                         (guestReady && loaderDoneNs != 0L && System.nanoTime() - loaderDoneNs < 400_000_000L)
                 }
@@ -337,6 +398,10 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                             canvas.restoreToCount(sc)
                         } else if (locked) {
                             drawLockedScreen(canvas)
+                        } else if (gpuDirect && gpuActive) {
+                            ensureBaseWallpaper()
+                            // Guest layer tree is below the overlay: keep the overlay fully transparent.
+                            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.SRC)
                         } else {
                             drawFrame(canvas)
                         }
@@ -349,6 +414,13 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                         frame++
                         drew = true
                         lastDrawNs = System.nanoTime()
+                    }
+                }
+                if (gpuDirect) {
+                    val nn = System.nanoTime()
+                    if (nn - gpuActiveCheckNs >= 200_000_000L) {
+                        gpuActiveCheckNs = nn
+                        gpuActive = gpuActiveFile.exists()
                     }
                 }
                 processCommands()
@@ -368,7 +440,7 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     runCatching {
                         statusFile.writeText(
                             "state=running size=${width}x${height} frame=$frame " +
-                                "dev=${if (shared != null) "mapped" else "missing"} " +
+                                "dev=${if (shared != null) "mapped" else "missing"} gpu=${if (gpuActive) 1 else 0} " +
                                 "guest=${guestW}x${guestH} seq=$lastSeq " +
                                 "mirror=${if (mirrorValid) "${mirrorW}x${mirrorH} f=$mirrorLastFrameSeq" else "none"} " +
                                 "mirrorFrames=$mirrorFrames desktop=${if (desktopActive) 1 else 0} hw=${if (hwCanvas) 1 else 0} wp=${gsiWallpaper?.width ?: 0}x${gsiWallpaper?.height ?: 0} perf=${String.format(Locale.US, "%.1ffps_%.1fms_%dMB", perfFps, perfFrameMs, perfMemMb)}\n",
@@ -742,6 +814,14 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     private fun updatePerfStats() {
         val now = System.nanoTime()
+        if (gpuDirect && gpuActive && now - guestFpsReadNs >= 500_000_000L) {
+            guestFpsReadNs = now
+            guestFpsText = runCatching { guestFpsFile.readText().trim() }.getOrDefault("")
+            val df = Regex("draws=(-?\\d+)").find(guestFpsText)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
+            val vf = Regex("vsyncFps=(\\d+)").find(guestFpsText)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
+            perfFps = df
+            perfFrameMs = if (vf > 0.5f) 1000f / vf else 0f
+        }
         if (perfWindowStartNs == 0L) {
             perfWindowStartNs = now
             perfWindowFrames = mirrorFrames
@@ -751,8 +831,10 @@ class HostSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         if (now - perfLastUpdateNs < 500_000_000L) return
         val elapsed = (now - perfWindowStartNs).coerceAtLeast(1L)
         val frames = mirrorFrames - perfWindowFrames
-        perfFps = frames * 1_000_000_000f / elapsed.toFloat()
-        perfFrameMs = if (perfFps > 0.05f) 1000f / perfFps else 0f
+        if (!(gpuDirect && gpuActive)) {
+            perfFps = frames * 1_000_000_000f / elapsed.toFloat()
+            perfFrameMs = if (perfFps > 0.05f) 1000f / perfFps else 0f
+        }
         var mem = readProcRssMb(0)
         val probePid = runCatching { File(sfs, "probe.pid").readText().trim().toIntOrNull() }.getOrNull() ?: 0
         if (probePid > 0) mem += readProcRssMb(probePid)
