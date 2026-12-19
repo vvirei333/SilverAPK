@@ -1417,11 +1417,11 @@ public class SystemServerProbe {
         String[][] entries = {
             {"SystemUI", "com.android.systemui"}, {"Launcher3QuickStep", "com.android.launcher3"},
             {"Settings", "com.android.settings"}, {"Jelly", "org.lineageos.jelly"},
-            {"LatinIME", "com.android.inputmethod.latin"}, {"PackageInstaller", "com.google.android.packageinstaller"},
-            {"DocumentsUI", "com.google.android.documentsui"}, {"SettingsProvider", "com.android.providers.settings"},
+            {"LatinIME", "com.android.inputmethod.latin"}, {"PackageInstaller", "com.android.packageinstaller"},
+            {"DocumentsUI", "com.android.documentsui"}, {"SettingsProvider", "com.android.providers.settings"},
             {"NetworkStack", "com.android.networkstack"}, {"InputDevices", "com.android.inputdevices"},
             {"SettingsIntelligence", "com.android.settings.intelligence"}, {"Dialer", "com.android.dialer"},
-            {"Contacts", "com.google.android.contacts"}, {"TeleService", "com.android.phone"},
+            {"Contacts", "com.android.contacts"}, {"TeleService", "com.android.phone"},
             {"Telecom", "com.android.server.telecom"}, {"DownloadProvider", "com.android.providers.downloads"},
             {"DownloadProviderUi", "com.android.providers.downloads.ui"},
             {"ExternalStorageProvider", "com.android.externalstorage"},
@@ -1430,16 +1430,25 @@ public class SystemServerProbe {
         for (String[] entry : entries) {
             String path = new java.io.File(dir, entry[0] + ".apk").getAbsolutePath();
             int flags = android.content.pm.PackageManager.GET_ACTIVITIES
+                    | android.content.pm.PackageManager.GET_RECEIVERS
+                    | android.content.pm.PackageManager.GET_SERVICES
+                    | android.content.pm.PackageManager.GET_PROVIDERS
                     | android.content.pm.PackageManager.GET_META_DATA
                     | android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS;
             android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageArchiveInfo(path, flags);
             if (pi == null || pi.applicationInfo == null)
                 throw new IllegalStateException("Invalid guest manifest " + entry[0]);
-            System.out.println("GuestManifest checked " + entry[0] + " package=" + pi.packageName + " expected=" + entry[1]);
+            if (!entry[1].equals(pi.packageName))
+                throw new IllegalStateException("Unexpected guest package " + entry[0] + ": " + pi.packageName + " expected " + entry[1]);
             pi.applicationInfo.sourceDir = pi.applicationInfo.publicSourceDir = path;
-            guestPackages.put(pi.packageName, pi);
+            if (guestPackages.put(pi.packageName, pi) != null)
+                throw new IllegalStateException("Duplicate guest package " + pi.packageName);
             System.out.println("GuestManifest " + pi.packageName + " activities="
-                    + (pi.activities == null ? 0 : pi.activities.length) + " version=" + pi.getLongVersionCode());
+                    + (pi.activities == null ? 0 : pi.activities.length)
+                    + " services=" + (pi.services == null ? 0 : pi.services.length)
+                    + " receivers=" + (pi.receivers == null ? 0 : pi.receivers.length)
+                    + " providers=" + (pi.providers == null ? 0 : pi.providers.length)
+                    + " version=" + pi.getLongVersionCode());
         }
     }
 
@@ -1456,25 +1465,110 @@ public class SystemServerProbe {
         return copy;
     }
 
+    static android.content.pm.ApplicationInfo guestApplicationInfo(String packageName,
+            android.content.pm.ApplicationInfo fallback) {
+        android.content.pm.PackageInfo guest = guestPackages.get(packageName);
+        if (guest == null) return fallback;
+        android.content.pm.ApplicationInfo identity = fallback;
+        if (identity == null) {
+            identity = new android.content.pm.ApplicationInfo(guest.applicationInfo);
+            try { identity.uid = android.system.Os.stat(guest.applicationInfo.sourceDir).st_uid; }
+            catch (Throwable ignored) { identity.uid = android.os.Process.myUid(); }
+        }
+        return guestApk(identity);
+    }
+
+    static android.content.pm.PackageInfo guestPackageInfo(String packageName,
+            android.content.pm.PackageInfo fallback) {
+        android.content.pm.PackageInfo archived = guestPackages.get(packageName);
+        if (archived == null) return fallback;
+        android.os.Parcel parcel = android.os.Parcel.obtain();
+        android.content.pm.PackageInfo result;
+        try {
+            archived.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            result = android.content.pm.PackageInfo.CREATOR.createFromParcel(parcel);
+        } finally { parcel.recycle(); }
+        android.content.pm.ApplicationInfo identity = fallback == null ? null : fallback.applicationInfo;
+        result.applicationInfo = guestApplicationInfo(packageName, identity);
+        if (result.activities != null) for (android.content.pm.ActivityInfo item : result.activities)
+            item.applicationInfo = result.applicationInfo;
+        if (result.receivers != null) for (android.content.pm.ActivityInfo item : result.receivers)
+            item.applicationInfo = result.applicationInfo;
+        if (result.services != null) for (android.content.pm.ServiceInfo item : result.services)
+            item.applicationInfo = result.applicationInfo;
+        if (result.providers != null) for (android.content.pm.ProviderInfo item : result.providers)
+            item.applicationInfo = result.applicationInfo;
+        return result;
+    }
+
+    static final java.util.Set<String> gLoggedGuestPmQueries =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    static Object addGuestPackagesToSlice(Object base, boolean applications) {
+        try {
+            Class<?> sliceClass = Class.forName("android.content.pm.ParceledListSlice");
+            java.util.LinkedHashMap<String, Object> merged = new java.util.LinkedHashMap<>();
+            if (base != null) {
+                Object value = sliceClass.getMethod("getList").invoke(base);
+                if (value instanceof java.util.List) for (Object item : (java.util.List) value) {
+                    String packageName = item instanceof android.content.pm.PackageInfo
+                            ? ((android.content.pm.PackageInfo) item).packageName
+                            : item instanceof android.content.pm.ApplicationInfo
+                                    ? ((android.content.pm.ApplicationInfo) item).packageName : null;
+                    if (packageName != null) merged.put(packageName, item);
+                }
+            }
+            for (String packageName : guestPackages.keySet()) {
+                Object host = null;
+                if (applications) host = hostApplicationInfo(packageName);
+                else host = invokeHostPm(Class.forName("android.content.pm.IPackageManager")
+                                .getMethod("getPackageInfo", String.class, long.class, int.class),
+                        new Object[]{packageName, Long.valueOf(0L), Integer.valueOf(0)});
+                Object item;
+                if (applications) {
+                    item = guestApplicationInfo(packageName,
+                            host instanceof android.content.pm.ApplicationInfo
+                                    ? (android.content.pm.ApplicationInfo) host : null);
+                } else {
+                    item = guestPackageInfo(packageName,
+                            host instanceof android.content.pm.PackageInfo
+                                    ? (android.content.pm.PackageInfo) host : null);
+                }
+                if (item != null) merged.put(packageName, item);
+            }
+            Object result = sliceClass.getConstructor(java.util.List.class)
+                    .newInstance(new java.util.ArrayList<>(merged.values()));
+            String key = applications ? "getInstalledApplications" : "getInstalledPackages";
+            if (gLoggedGuestPmQueries.add(key))
+                System.out.println("GuestPackageRegistry " + key + " host="
+                        + (base == null ? 0 : merged.size() - guestPackages.size())
+                        + " guest=" + guestPackages.size() + " total=" + merged.size());
+            return result;
+        } catch (Throwable t) {
+            System.out.println("GuestPackageRegistry merge FAIL applications=" + applications + " :: " + t);
+            return base;
+        }
+    }
+
+    static android.content.pm.ApplicationInfo hostApplicationInfo(String packageName) {
+        try {
+            Object hpm = hostPackageManager();
+            if (hpm == null) return null;
+            Object value = Class.forName("android.content.pm.IPackageManager")
+                    .getMethod("getApplicationInfo", String.class, long.class, int.class)
+                    .invoke(hpm, packageName, 0L, 0);
+            return value instanceof android.content.pm.ApplicationInfo
+                    ? (android.content.pm.ApplicationInfo) value : null;
+        } catch (Throwable ignored) { return null; }
+    }
+
     static android.content.pm.ActivityInfo guestActivityInfo(android.content.ComponentName cn) throws Exception {
         android.content.pm.PackageInfo pi = guestPackages.get(cn.getPackageName());
         if (pi == null) return null;
         if (pi.activities != null) for (android.content.pm.ActivityInfo declaration : pi.activities) {
             if (!cn.getClassName().equals(declaration.name)) continue;
             android.content.pm.ActivityInfo result = new android.content.pm.ActivityInfo(declaration);
-            android.content.pm.ApplicationInfo identity = null;
-            try {
-                Object pm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
-                identity = (android.content.pm.ApplicationInfo)Class.forName("android.content.pm.IPackageManager")
-                        .getMethod("getApplicationInfo", String.class, long.class, int.class)
-                        .invoke(pm, pi.packageName, 0L, 0);
-            } catch (ReflectiveOperationException ignored) {}
-            if (identity == null) {
-                identity = new android.content.pm.ApplicationInfo(pi.applicationInfo);
-                identity.uid = android.system.Os.stat(pi.applicationInfo.sourceDir).st_uid;
-                if (identity.uid < 0) throw new IllegalStateException("Missing runtime UID");
-            }
-            result.applicationInfo = guestApk(identity);
+            result.applicationInfo = guestApplicationInfo(pi.packageName, hostApplicationInfo(pi.packageName));
             System.out.println("GuestManifest resolved " + cn.flattenToShortString());
             return result;
         }
@@ -5893,6 +5987,33 @@ public class SystemServerProbe {
                 if (name.equals("getPackageUid") && a != null && a.length >= 1 && ("com.android.systemui".equals(a[0]) || "com.android.launcher3".equals(a[0]))) {
                     return Integer.valueOf(1000);
                 }
+                if (name.equals("getInstalledPackages") || name.equals("getInstalledApplications")) {
+                    Object base;
+                    try { base = m.invoke(real, a); }
+                    catch (java.lang.reflect.InvocationTargetException ite) { base = invokeHostPm(m, a); }
+                    return addGuestPackagesToSlice(base, name.equals("getInstalledApplications"));
+                }
+                if (a != null && a.length > 0 && a[0] instanceof String
+                        && guestPackages.containsKey((String) a[0])) {
+                    String packageName = (String) a[0];
+                    if (name.equals("getPackageInfo")) {
+                        Object hostInfo = invokeHostPm(m, a);
+                        return guestPackageInfo(packageName,
+                                hostInfo instanceof android.content.pm.PackageInfo
+                                        ? (android.content.pm.PackageInfo) hostInfo : null);
+                    }
+                    if (name.equals("getApplicationInfo"))
+                        return guestApplicationInfo(packageName, hostApplicationInfo(packageName));
+                    if (name.equals("getPackageUid")) {
+                        android.content.pm.ApplicationInfo ai = hostApplicationInfo(packageName);
+                        return Integer.valueOf(ai == null ? android.os.Process.myUid() : ai.uid);
+                    }
+                }
+                if (name.equals("getActivityInfo") && a != null && a.length > 0
+                        && a[0] instanceof android.content.ComponentName
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName())) {
+                    return guestActivityInfo((android.content.ComponentName) a[0]);
+                }
                 if (name.equals("asBinder")) return holder[0];
                 try {
                     Object r = m.invoke(real, a);
@@ -6847,6 +6968,15 @@ public class SystemServerProbe {
                     patchCeDataInodes(realB);
                     b = wrapPackageService(realB);
                     refreshSystemPackageManager(b);
+                    try {
+                        Class<?> atCls = Class.forName("android.app.ActivityThread");
+                        Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                        Object ctx = atCls.getMethod("getSystemContext").invoke(at);
+                        indexGuestPackages((android.content.Context) ctx);
+                        System.out.println("SystemServerProbe: guest package index loaded before package queries");
+                    } catch (Throwable t) {
+                        System.out.println("SystemServerProbe: early guest package index FAIL " + t);
+                    }
                 }
                 local.put(key, b);
                 try {
