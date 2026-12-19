@@ -138,6 +138,7 @@ public class SystemServerProbe {
     static String gGpuWatchSig = "";
     static long gGpuWatchLast;
     static volatile boolean gGuestAnimStarted = false;
+    static volatile boolean gGuestTransitionInProgress = false;
     static boolean guestAppWindowShown() {
         if (gGuestActivity == null) return false;
         try {
@@ -435,7 +436,7 @@ public class SystemServerProbe {
                 sb.append('[').append(title);
                 boolean guestShown = guestAppWindowShown();
                 boolean want;
-                if (title.equals("Launcher3")) want = gGuestActivity == null || !guestShown;
+                if (title.equals("Launcher3")) want = !gGuestTransitionInProgress && (gGuestActivity == null || !guestShown);
                 else want = gGuestActivity != null && title.equals("GuestApp:" + gGuestPkg);
                 if (want && guestShown && !shadeOver && title.startsWith("GuestApp:") && !gGuestAnimStarted) {
                     gGuestAnimStarted = true;
@@ -1412,7 +1413,39 @@ public class SystemServerProbe {
     static volatile String gGuestPkg = "";
     static volatile Object gGuestApp = null;
     static volatile Object gGuestPrevInitialApp = null;
+    static volatile android.app.Instrumentation gHostInstrumentation;
+    static volatile boolean gGuestFinishRequested = false;
+    static volatile boolean gGuestFinishAffinity = false;
+    static volatile int gGuestFinishResultCode = android.app.Activity.RESULT_CANCELED;
+    static volatile android.content.Intent gGuestFinishResultData = null;
     static volatile boolean gGuestLaunchBusy = false;
+    static void requestGuestFinish(String source, String method, Object[] args) {
+        android.app.Activity current = gGuestActivity instanceof android.app.Activity
+                ? (android.app.Activity) gGuestActivity : null;
+        if (current == null || gGuestFinishRequested) return;
+        android.content.Intent result = null;
+        int resultCode = android.app.Activity.RESULT_CANCELED;
+        if (args != null) for (Object arg : args) {
+            if (arg instanceof android.content.Intent) result = (android.content.Intent) arg;
+            else if (arg instanceof Integer) resultCode = ((Integer) arg).intValue();
+        }
+        gGuestFinishRequested = true;
+        gGuestFinishAffinity = method.equals("finishActivityAffinity");
+        gGuestFinishResultCode = resultCode;
+        gGuestFinishResultData = result;
+        System.out.println("SystemServerProbe: " + source + "." + method + " requested by "
+                + current.getClass().getName() + " result=" + resultCode + " data=" + result);
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            if (gGuestActivity != current || !gGuestFinishRequested) return;
+            android.content.Intent prev = gGuestBackStack.pollLast();
+            if (prev != null) {
+                android.content.ComponentName pc = prev.getComponent();
+                System.out.println("SystemServerProbe: finish -> resume guest " + pc);
+                gGuestPopDepth++;
+                launchGuestActivity(pc == null ? null : pc.flattenToString(), prev);
+            } else closeGuestActivity(false);
+        });
+    }
 
     static Object getFieldRecursive(Object obj, String name) {
         if (obj == null) return null;
@@ -1582,12 +1615,33 @@ public class SystemServerProbe {
         }
     }
     static final java.util.ArrayDeque<android.content.Intent> gGuestBackStack = new java.util.ArrayDeque<>();
+    static final java.util.concurrent.ConcurrentHashMap<String, Integer> gGuestPackageUids = new java.util.concurrent.ConcurrentHashMap<>();
     static android.content.Intent gGuestCurrentIntent;
     static volatile int gGuestPopDepth = 0;
     static boolean guestStartActivity(android.content.Context who, android.content.Intent intent) {
         try {
             if (intent == null) return false;
             android.content.Intent in = new android.content.Intent(intent);
+            String action = in.getAction();
+            if ("android.settings.WIFI_SETTINGS".equals(action)
+                    || "android.settings.panel.action.WIFI".equals(action)) {
+                android.content.Context host = gLauncherActivity instanceof android.content.Context
+                        ? (android.content.Context) gLauncherActivity : null;
+                if (host == null || gHostInstrumentation == null) return false;
+                in.setComponent(null);
+                in.setPackage(null);
+                in.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                Object at = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null);
+                java.lang.reflect.Field inf = Class.forName("android.app.ActivityThread").getDeclaredField("mInstrumentation");
+                inf.setAccessible(true);
+                Object active = inf.get(at);
+                try {
+                    inf.set(at, gHostInstrumentation);
+                    host.startActivity(in);
+                    System.out.println("SystemServerProbe: delegated guest Wi-Fi settings to host Android action=" + action);
+                    return true;
+                } finally { if (active != null) inf.set(at, active); }
+            }
             android.content.pm.ResolveInfo ri = who.getPackageManager().resolveActivity(in, 0);
             if (ri == null || ri.activityInfo == null) {
                 if (in.getComponent() == null) return false;
@@ -1672,6 +1726,19 @@ public class SystemServerProbe {
             Class<?> stub = Class.forName("android.content.pm.IPackageManager$Stub");
             return stub.getMethod("asInterface", IBinder.class).invoke(null, b);
         } catch (Throwable t) { return null; }
+    }
+    static int hostPackageUid(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return -1;
+        Integer known = gGuestPackageUids.get(packageName);
+        if (known != null) return known.intValue();
+        try {
+            Object hpm = hostPackageManager();
+            if (hpm == null) return -1;
+            Object value = Class.forName("android.content.pm.IPackageManager")
+                    .getMethod("getPackageUid", String.class, long.class, int.class)
+                    .invoke(hpm, packageName, 0L, 0);
+            return value instanceof Number ? ((Number) value).intValue() : -1;
+        } catch (Throwable t) { return -1; }
     }
     static volatile long gLauncherStartedMs = 0, gLauncherResumedMs = 0;
     static final boolean gDeferredTestBypass = false;
@@ -1789,7 +1856,7 @@ public class SystemServerProbe {
             Object pm = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
             Class<?> ipmCls = Class.forName("android.content.pm.IPackageManager");
             android.content.Intent intent = incoming != null ? new android.content.Intent(incoming) : new android.content.Intent();
-            gGuestCurrentIntent = intent;
+            final android.content.Intent previousIntent = gGuestCurrentIntent != null ? new android.content.Intent(gGuestCurrentIntent) : null;
 
             android.content.ComponentName cn = intent.getComponent();
             if (cn == null && spec != null && !spec.startsWith("PKG:")) cn = android.content.ComponentName.unflattenFromString(spec);
@@ -1824,11 +1891,15 @@ public class SystemServerProbe {
             intent.setComponent(cn);
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             System.out.println("SystemServerProbe: GuestLaunch start " + cn.flattenToShortString() + " action=" + intent.getAction());
-            if (gGuestActivity != null && gGuestCurrentIntent != null && !inPop) {
+            final boolean switchingGuestActivity = gGuestActivity != null;
+            gGuestFinishRequested = false;
+            gGuestFinishAffinity = false;
+            if (switchingGuestActivity) gGuestTransitionInProgress = true;
+            if (switchingGuestActivity && previousIntent != null && !inPop) {
                 if (gGuestBackStack.size() > 24) gGuestBackStack.pollFirst();
-                gGuestBackStack.addLast(gGuestCurrentIntent);
+                gGuestBackStack.addLast(previousIntent);
             }
-            if (gGuestActivity != null) closeGuestActivity(false);
+            if (switchingGuestActivity) closeGuestActivity(false, false);
             Object actInfoObj = null;
             try { actInfoObj = ipmCls.getMethod("getActivityInfo", android.content.ComponentName.class, long.class, int.class).invoke(pm, cn, 0L, 0); } catch (Throwable ta) { System.out.println("SystemServerProbe: GuestLaunch getActivityInfo FAIL " + ta); }
             if (actInfoObj == null && gLauncherActivity instanceof android.content.Context) {
@@ -1853,6 +1924,7 @@ public class SystemServerProbe {
             }
             android.content.pm.ApplicationInfo appInfo = actInfo.applicationInfo;
             if (appInfo == null) { System.out.println("SystemServerProbe: GuestLaunch no ApplicationInfo pkg=" + pkg); return false; }
+            if (appInfo.uid > 0 && appInfo.uid != 1000) gGuestPackageUids.put(pkg, Integer.valueOf(appInfo.uid));
             String dataRoot = System.getenv("ANDROID_DATA");
             if (dataRoot == null || dataRoot.isEmpty()) dataRoot = "/data/user/0/dev.silver.shell/files";
             java.io.File appData = new java.io.File(dataRoot, "guest_apps/" + pkg);
@@ -1921,6 +1993,8 @@ public class SystemServerProbe {
             java.lang.reflect.Field instF = atCls.getDeclaredField("mInstrumentation");
             instF.setAccessible(true);
             Object inst = instF.get(at);
+            if (!(inst instanceof GuestInstrumentation) && inst instanceof android.app.Instrumentation)
+                gHostInstrumentation = (android.app.Instrumentation) inst;
             if (!(inst instanceof GuestInstrumentation)) {
                 inst = new GuestInstrumentation();
                 instF.set(at, inst);
@@ -2100,6 +2174,7 @@ public class SystemServerProbe {
             gGuestActivity = activity;
             gGuestDecor = decor;
             gGuestPkg = pkg;
+            gGuestCurrentIntent = new android.content.Intent(intent);
             gGuestPrevInitialApp = gLauncherApp;
             final String title = "GuestApp:" + pkg;
             try {
@@ -2112,17 +2187,23 @@ public class SystemServerProbe {
                 lp.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
                 lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
                 lp.format = android.graphics.PixelFormat.TRANSLUCENT;
+                lp.flags &= ~(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+                lp.flags |= android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+                lp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+                        | android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
                 decor.setVisibility(android.view.View.VISIBLE);
                 wm.addView(decor, lp);
                 try {
                     decor.setPivotX(620f);
                     decor.setPivotY(1386f);
-                    decor.setAlpha(0f);
-                    decor.setScaleX(0.86f);
-                    decor.setScaleY(0.86f);
-                    gGuestAnimStarted = false;
+                    decor.setAlpha(switchingGuestActivity ? 1f : 0f);
+                    decor.setScaleX(switchingGuestActivity ? 1f : 0.86f);
+                    decor.setScaleY(switchingGuestActivity ? 1f : 0.86f);
+                    gGuestAnimStarted = switchingGuestActivity;
                 } catch (Throwable ig) {}
-                try { repairLauncherWindowVisibility(); } catch (Throwable ig) {}
+                if (!switchingGuestActivity) try { repairLauncherWindowVisibility(); } catch (Throwable ig) {}
+                gGuestTransitionInProgress = false;
                 System.out.println("SystemServerProbe: GuestLaunch window added title=" + title);
                 scheduleGuestAppearWatch(pkg);
             } catch (Throwable tw) {
@@ -2186,6 +2267,7 @@ public class SystemServerProbe {
             c.printStackTrace(System.out);
             return false;
         } finally {
+            gGuestTransitionInProgress = false;
             gGuestLaunchBusy = false;
         }
     }
@@ -2198,6 +2280,9 @@ public class SystemServerProbe {
         gPendingGuestView = null;
     }
     static void closeGuestActivity(boolean doPauseResume) {
+        closeGuestActivity(doPauseResume, true);
+    }
+    static void closeGuestActivity(boolean doPauseResume, boolean returnToLauncher) {
         Object act = gGuestActivity;
         Object decor = gGuestDecor;
         if (act == null) return;
@@ -2205,7 +2290,7 @@ public class SystemServerProbe {
         gGuestActivity = null;
         gGuestDecor = null;
         gGuestAnimStarted = false;
-        try { repairLauncherWindowVisibility(); } catch (Throwable ig) {}
+        if (returnToLauncher) try { repairLauncherWindowVisibility(); } catch (Throwable ig) {}
         try {
             if (act instanceof android.app.Activity) {
                 android.app.Activity a = (android.app.Activity) act;
@@ -2240,7 +2325,7 @@ public class SystemServerProbe {
         gGuestPkg = "";
         if (gLauncherApp != null) guestSetInitialApplication(gLauncherApp);
         // Return Launcher to NORMAL so it is visible under/after the guest window is removed.
-        try { if (gLauncherActivity != null) launcherGoTo("NORMAL", false); } catch (Throwable ig) {}
+        if (returnToLauncher) try { if (gLauncherActivity != null) launcherGoTo("NORMAL", false); } catch (Throwable ig) {}
         System.out.flush();
     }
     static Object gHostServiceManager;
@@ -4261,16 +4346,25 @@ public class SystemServerProbe {
         try {
             System.out.println("SystemServerProbe: DirectExpand shadeCtrl=" + shadeObjName(gShadeController));
             if (gShadeController != null) {
-                java.lang.reflect.Method m = gShadeController.getClass().getMethod("instantExpandShade");
-                m.setAccessible(true);
-                Object r = m.invoke(gShadeController);
-                System.out.println("SystemServerProbe: DirectExpand instantExpandShade -> " + r);
-                try {
-                    java.lang.reflect.Method m2 = gShadeController.getClass().getMethod("expandToQs");
-                    m2.setAccessible(true);
-                    Object r2 = m2.invoke(gShadeController);
-                    System.out.println("SystemServerProbe: DirectExpand expandToQs -> " + r2);
-                } catch (Throwable t2) { System.out.println("SystemServerProbe: DirectExpand expandToQs ERR " + t2); }
+                java.lang.reflect.Method expand = null;
+                String expandName = null;
+                for (String name : new String[]{"animateExpandQs", "animateExpandShade"}) {
+                    try { expand = gShadeController.getClass().getMethod(name); expandName = name; break; }
+                    catch (NoSuchMethodException ignored) {}
+                }
+                if (expand != null) {
+                    expand.setAccessible(true);
+                    System.out.println("SystemServerProbe: DirectExpand " + expandName + " -> " + expand.invoke(gShadeController));
+                } else {
+                    java.lang.reflect.Method instant = gShadeController.getClass().getMethod("instantExpandShade");
+                    instant.setAccessible(true);
+                    System.out.println("SystemServerProbe: DirectExpand legacy instantExpandShade -> " + instant.invoke(gShadeController));
+                    try {
+                        java.lang.reflect.Method toQs = gShadeController.getClass().getMethod("expandToQs");
+                        toQs.setAccessible(true);
+                        System.out.println("SystemServerProbe: DirectExpand legacy expandToQs -> " + toQs.invoke(gShadeController));
+                    } catch (Throwable t2) { System.out.println("SystemServerProbe: DirectExpand expandToQs ERR " + t2); }
+                }
             }
         } catch (Throwable t) { System.out.println("SystemServerProbe: DirectExpand FAIL " + t); t.printStackTrace(System.out); }
         System.out.flush();
@@ -6040,6 +6134,36 @@ public class SystemServerProbe {
             return realBinder;
         }
     }
+    static IBinder wrapColorDisplayService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.hardware.display.ColorDisplayManager").getClassLoader();
+            Class<?> iface = Class.forName("android.hardware.display.IColorDisplayManager", true, cl);
+            Class<?> stub = Class.forName("android.hardware.display.IColorDisplayManager$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+                if (m.getName().equals("asBinder")) return holder[0];
+                try {
+                    return m.invoke(real, a);
+                } catch (java.lang.reflect.InvocationTargetException ite) {
+                    Throwable c = ite.getCause();
+                    if (m.getName().equals("isDeviceColorManaged") && c instanceof SecurityException) {
+                        System.out.println("SystemServerProbe: color_display isDeviceColorManaged denied; report unsupported display gamut to guest");
+                        return Boolean.FALSE;
+                    }
+                    throw c;
+                }
+            });
+            IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
+            holder[0] = wrapper;
+            System.out.println("SystemServerProbe: wrapped color_display service");
+            return wrapper;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: wrap color_display FAIL " + t);
+            return realBinder;
+        }
+    }
     static IBinder wrapMediaProjectionService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.media.projection.MediaProjectionManager").getClassLoader();
@@ -6089,7 +6213,7 @@ public class SystemServerProbe {
                         || n.equals("setForceSendResultForMediaProjection") || n.equals("setHandoffEnabled")
                         || n.equals("registerRemoteAnimations") || n.equals("releaseActivityInstance")) {
                     if (n.equals("finishActivity") || n.equals("finishActivityAffinity") || n.equals("finishSubActivity"))
-                        System.out.println("SystemServerProbe: ActivityClient." + n + " intercepted (synthetic activity token)");
+                        requestGuestFinish("ActivityClient", n, a);
                     Class<?> rt = m.getReturnType();
                     if (rt == boolean.class) return Boolean.FALSE;
                     if (rt == int.class) return Integer.valueOf(0);
@@ -6216,7 +6340,7 @@ public class SystemServerProbe {
                     }
                 }
                 if (name.equals("finishActivity") || name.equals("finishActivityAffinity")) {
-                    System.out.println("SystemServerProbe: AMS " + name + " (no-op)");
+                    requestGuestFinish("AMS", name, a);
                     if (m.getReturnType() == boolean.class) return Boolean.TRUE;
                     if (m.getReturnType() == int.class) return Integer.valueOf(0);
                     if (m.getReturnType() == void.class) return null;
@@ -6250,6 +6374,31 @@ public class SystemServerProbe {
                 } catch (java.lang.reflect.InvocationTargetException ite) {
                     Throwable c = ite.getCause();
                     String msg = c == null ? "" : String.valueOf(c.getMessage());
+                    if (name.equals("bindServiceInstance") && c instanceof SecurityException) {
+                        int callingPackageIndex = -1;
+                        String callerPackage = null;
+                        if (a != null) {
+                            for (int ai = a.length - 1; ai >= 0; ai--) {
+                                if (a[ai] instanceof String) { callingPackageIndex = ai; callerPackage = (String) a[ai]; break; }
+                            }
+                        }
+                        System.out.println("SystemServerProbe: AMS bindServiceInstance denied msg=" + msg + " callingPackage=" + callerPackage + " argCount=" + (a == null ? 0 : a.length));
+                        if (!msg.contains("calling package not owned by calling UID") || callingPackageIndex < 0) throw c;
+                        int callerUid = hostPackageUid(callerPackage);
+                        if (callerUid >= 0) {
+                            int previousUid = android.os.Binder.getCallingUid();
+                            try {
+                                VirtualUid.setUid(callerUid);
+                                System.out.println("SystemServerProbe: AMS bindServiceInstance retry package=" + callerPackage + " uid=" + callerUid);
+                                return m.invoke(real, a);
+                            } catch (java.lang.reflect.InvocationTargetException retry) {
+                                Throwable retryCause = retry.getCause();
+                                throw retryCause != null ? retryCause : retry;
+                            } finally {
+                                VirtualUid.setUid(previousUid);
+                            }
+                        }
+                    }
                     if (c instanceof SecurityException && name.equals("getContentProvider") && msg.contains("does not match caller")) {
                         try {
                             Object[] a2 = (Object[]) a.clone();
@@ -6537,6 +6686,7 @@ public class SystemServerProbe {
                 if (key.equals("media_projection")) b = wrapMediaProjectionService(b);
                 if (key.equals("accessibility")) b = wrapAccessibilityService(b);
                 if (key.equals("notification")) b = wrapNotificationService(b);
+                if (key.equals("color_display")) b = wrapColorDisplayService(b);
                 if (key.equals("clipboard")) b = wrapClipboardService(b);
                 if (key.equals("webviewupdate")) b = wrapWebViewUpdateService(b);
                 if (key.equals("connectivity")) b = wrapConnectivityService(b);
