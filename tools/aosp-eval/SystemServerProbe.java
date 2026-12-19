@@ -5722,6 +5722,15 @@ public class SystemServerProbe {
             String key = (a != null && a.length > 0 && a[0] instanceof String) ? (String) a[0] : "";
             if (n.equals("addService")) {
                 IBinder realB = (IBinder) a[1];
+                if (key.equals("jobscheduler") && local.containsKey("jobscheduler")) {
+                    System.out.println("SystemServerProbe: ignoring real addService(jobscheduler) (keep fake for in-process apps)");
+                    try {
+                        Field cacheF0 = sm.getDeclaredField("sCache");
+                        cacheF0.setAccessible(true);
+                        ((Map<?, ?>) cacheF0.get(null)).remove(key);
+                    } catch (Throwable ignore) {}
+                    return null;
+                }
                 IBinder b = realB;
                 if (key.equals("activity")) gRealActivity = realB;
                 if (key.equals("appops")) b = wrapAppOpsService(b);
