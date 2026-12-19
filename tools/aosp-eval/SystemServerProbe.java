@@ -318,6 +318,7 @@ public class SystemServerProbe {
             java.io.File f = gpuStateFile("guest-settings.txt");
             if (!f.isFile()) return;
             String txt = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            if (txt.equals(gGuestSettingsApplied)) return;
             StringBuilder sb = new StringBuilder();
             boolean internetOn = false;
             for (String line : txt.split("\n")) {
@@ -2894,17 +2895,26 @@ public class SystemServerProbe {
     static Object gHostServiceManager;
     static volatile boolean gVirtualKeyboardFixed = false;
     static volatile boolean gVirtualKeyboardFixLogged = false;
+    static volatile boolean gVirtualKeyboardAttemptLogged = false;
+    static volatile boolean gVirtualKeyboardErrorLogged = false;
     static void installVirtualKeyboardFix() {
         try {
             Class<?> imgCls = Class.forName("android.hardware.input.InputManagerGlobal");
             Object img = imgCls.getMethod("getInstance").invoke(null);
             if (img == null) return;
-            try { imgCls.getMethod("getInputDevice", int.class).invoke(img, Integer.valueOf(-1)); } catch (Throwable ig) {}
-            Object devicesObj = getFieldRecursive(img, "mInputDevices");
-            if (!(devicesObj instanceof android.util.SparseArray)) {
-                if (!gVirtualKeyboardFixLogged) { gVirtualKeyboardFixLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix: no mInputDevices yet"); }
-                return;
+            if (!gVirtualKeyboardAttemptLogged) {
+                gVirtualKeyboardAttemptLogged = true;
+                System.out.println("SystemServerProbe: virtual keyboard fixer started; inspecting guest cache and host input service");
             }
+            java.lang.reflect.Field devicesField = findFieldRecursive(img, "mInputDevices");
+            if (devicesField == null) return;
+            devicesField.setAccessible(true);
+            Object devicesObj = devicesField.get(img);
+            if (devicesObj == null) {
+                devicesObj = new android.util.SparseArray();
+                devicesField.set(img, devicesObj);
+            }
+            if (!(devicesObj instanceof android.util.SparseArray)) return;
             android.util.SparseArray sa = (android.util.SparseArray) devicesObj;
             if (sa.indexOfKey(-1) >= 0 && sa.get(-1) != null) {
                 try {
@@ -2925,6 +2935,15 @@ public class SystemServerProbe {
                         Object dev = null;
                         try { dev = hostIm.getClass().getMethod("getInputDevice", int.class).invoke(hostIm, Integer.valueOf(-1)); } catch (Throwable ig) {}
                         if (dev instanceof android.view.InputDevice) { src = (android.view.InputDevice) dev; srcDesc = "host(-1)"; }
+                        try {
+                            int[] ids = (int[]) hostIm.getClass().getMethod("getInputDeviceIds").invoke(hostIm);
+                            if (ids != null) for (int id : ids) {
+                                try {
+                                    Object hostDev = hostIm.getClass().getMethod("getInputDevice", int.class).invoke(hostIm, Integer.valueOf(id));
+                                    if (hostDev instanceof android.view.InputDevice) synchronized (sa) { if (sa.indexOfKey(id) < 0) sa.put(id, hostDev); }
+                                } catch (Throwable ignoredDevice) {}
+                            }
+                        } catch (Throwable ignoredIds) {}
                         if (src == null) {
                             try {
                                 int[] ids = (int[]) hostIm.getClass().getMethod("getInputDeviceIds").invoke(hostIm);
@@ -2945,10 +2964,9 @@ public class SystemServerProbe {
                 }
             }
             if (src == null) {
-                if (!gVirtualKeyboardFixLogged) { gVirtualKeyboardFixLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix: no source InputDevice found"); }
                 return;
             }
-            sa.put(-1, src);
+            synchronized (sa) { sa.put(-1, src); }
             try {
                 Object k = Class.forName("android.view.KeyCharacterMap").getMethod("load", int.class).invoke(null, Integer.valueOf(-1));
                 if (k != null) {
@@ -2960,16 +2978,28 @@ public class SystemServerProbe {
                     }
                 }
             } catch (Throwable tt) {
-                sa.remove(-1);
+                synchronized (sa) { sa.remove(-1); }
                 if (!gVirtualKeyboardFixLogged) {
-                    gVirtualKeyboardFixLogged = true;
                     Throwable c = tt instanceof java.lang.reflect.InvocationTargetException && tt.getCause() != null ? tt.getCause() : tt;
                     System.out.println("SystemServerProbe: virtual keyboard fix test FAIL src=" + srcDesc + " :: " + c);
                 }
             }
         } catch (Throwable t) {
-            if (!gVirtualKeyboardFixLogged) { gVirtualKeyboardFixLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix FAIL " + t); }
+            if (!gVirtualKeyboardErrorLogged) { gVirtualKeyboardErrorLogged = true; System.out.println("SystemServerProbe: virtual keyboard fix FAIL " + t); }
         }
+    }
+    static void scheduleVirtualKeyboardFixer() {
+        Thread fixer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 1800 && !gVirtualKeyboardFixed; i++) {
+                    if (android.os.Looper.getMainLooper() != null) installVirtualKeyboardFix();
+                    if (!gVirtualKeyboardFixed) Thread.sleep(50L);
+                }
+                if (!gVirtualKeyboardFixed) System.out.println("SystemServerProbe: virtual keyboard fixer timed out");
+            } catch (Throwable t) { System.out.println("SystemServerProbe: virtual keyboard fixer failed " + t); }
+        }, "VirtualKeyboardFixer");
+        fixer.setDaemon(true);
+        fixer.start();
     }
 
     static Object gFakeContentProvider = null;
@@ -7078,6 +7108,97 @@ public class SystemServerProbe {
             return realBinder;
         }
     }
+    static IBinder wrapInputService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.hardware.input.InputManager").getClassLoader();
+            Class<?> iface = Class.forName("android.hardware.input.IInputManager", true, cl);
+            Class<?> stub = Class.forName("android.hardware.input.IInputManager$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+                String name = m.getName();
+                if (name.equals("asBinder")) return holder[0];
+                try { return m.invoke(real, a); }
+                catch (java.lang.reflect.InvocationTargetException ite) {
+                    Throwable c = ite.getCause();
+                    if (c instanceof SecurityException && name.toLowerCase().contains("keygesture")) {
+                        System.out.println("SystemServerProbe: input " + name + " unavailable to guest host uid; allow SystemUI startup");
+                        Class<?> rt = m.getReturnType();
+                        if (rt == void.class) return null;
+                        if (rt == boolean.class) return Boolean.FALSE;
+                        if (rt == int.class) return Integer.valueOf(0);
+                        if (rt == long.class) return Long.valueOf(0L);
+                        return null;
+                    }
+                    throw c;
+                }
+            });
+            IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
+            holder[0] = wrapper;
+            try {
+                Class<?> imgCls = Class.forName("android.hardware.input.InputManagerGlobal");
+                java.lang.reflect.Field sf = imgCls.getDeclaredField("sInstance");
+                sf.setAccessible(true);
+                Object img = sf.get(null);
+                if (img != null) {
+                    java.lang.reflect.Field imf = findFieldRecursive(img, "mIm");
+                    if (imf != null) { imf.setAccessible(true); imf.set(img, proxy); }
+                }
+            } catch (Throwable t) { System.out.println("SystemServerProbe: InputManagerGlobal wrapper install FAIL " + t); }
+            System.out.println("SystemServerProbe: wrapped input service and redirected InputManagerGlobal.mIm");
+            System.out.flush();
+            return wrapper;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: wrap input service FAIL " + t);
+            return realBinder;
+        }
+    }
+    static IBinder wrapWifiService(IBinder realBinder) {
+        try {
+            ClassLoader cl = Class.forName("android.net.wifi.WifiManager").getClassLoader();
+            Class<?> iface = Class.forName("android.net.wifi.IWifiManager", true, cl);
+            Class<?> stub = Class.forName("android.net.wifi.IWifiManager$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
+                String name = m.getName();
+                if (name.equals("asBinder")) return holder[0];
+                if (name.equals("isWifiEnabled") || name.equals("getWifiEnabledState"))
+                    return name.equals("isWifiEnabled") ? Boolean.valueOf(gGuestInternetEnabled) : Integer.valueOf(gGuestInternetEnabled ? 3 : 1);
+                if (name.equals("setWifiEnabled")) {
+                    boolean enabled = false;
+                    if (a != null) for (Object arg : a) if (arg instanceof Boolean) { enabled = ((Boolean) arg).booleanValue(); break; }
+                    gGuestInternetEnabled = enabled;
+                    gFakeSettings.put("wifi_on", enabled ? "1" : "0");
+                    gFakeSettings.put("mobile_data", enabled ? "1" : "0");
+                    gFakeSettings.put("airplane_mode_on", enabled ? "0" : "1");
+                    System.out.println("SystemServerProbe: guest Wi-Fi " + (enabled ? "enabled (host network bridge)" : "disabled"));
+                    Class<?> rt = m.getReturnType();
+                    if (rt == boolean.class || rt == Boolean.class) return Boolean.TRUE;
+                    if (rt == int.class) return Integer.valueOf(0);
+                    return null;
+                }
+                try { return m.invoke(real, a); }
+                catch (java.lang.reflect.InvocationTargetException ite) {
+                    Throwable c = ite.getCause();
+                    if (c instanceof SecurityException && name.startsWith("setWifi")) {
+                        System.out.println("SystemServerProbe: guest Wi-Fi setting accepted despite host privileged permission boundary: " + name);
+                        return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
+                    }
+                    throw c;
+                }
+            });
+            IBinder wrapper = new IBinderWrapper((android.os.IInterface) proxy, desc);
+            holder[0] = wrapper;
+            System.out.println("SystemServerProbe: wrapped Wi-Fi service for host-network guest toggle");
+            return wrapper;
+        } catch (Throwable t) {
+            System.out.println("SystemServerProbe: wrap Wi-Fi service FAIL " + t);
+            return realBinder;
+        }
+    }
     static IBinder wrapAccessibilityService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.view.accessibility.AccessibilityManager").getClassLoader();
@@ -7766,6 +7887,8 @@ public class SystemServerProbe {
                 if (key.equals("clipboard")) b = wrapClipboardService(b);
                 if (key.equals("webviewupdate")) b = wrapWebViewUpdateService(b);
                 if (key.equals("connectivity")) b = wrapConnectivityService(b);
+                if (key.equals("input")) b = wrapInputService(b);
+                if (key.equals("wifi")) b = wrapWifiService(b);
                 if (key.equals("input")) {
                     // Install the virtual -1 keyboard device as early as possible (before the guest
                     // android.display thread tries KeyCharacterMap.load(-1) during boot).
@@ -8299,6 +8422,7 @@ public class SystemServerProbe {
             System.out.println("SystemServerProbe: install ActivityThread.sMainThreadHandler FAIL " + th);
         }
         scheduleFrameworkApplicationFixer();
+        scheduleVirtualKeyboardFixer();
         System.out.println("SystemServerProbe: invoking real SystemServer.main");
         System.out.flush();
         Class<?> ss = Class.forName("com.android.server.SystemServer");
