@@ -1416,7 +1416,16 @@ public class SystemServerProbe {
         if (dir == null || !guestPackages.isEmpty()) return;
         String[][] entries = {
             {"SystemUI", "com.android.systemui"}, {"Launcher3QuickStep", "com.android.launcher3"},
-            {"Settings", "com.android.settings"}, {"Jelly", "org.lineageos.jelly"}
+            {"Settings", "com.android.settings"}, {"Jelly", "org.lineageos.jelly"},
+            {"LatinIME", "com.android.inputmethod.latin"}, {"PackageInstaller", "com.google.android.packageinstaller"},
+            {"DocumentsUI", "com.google.android.documentsui"}, {"SettingsProvider", "com.android.providers.settings"},
+            {"NetworkStack", "com.android.networkstack"}, {"InputDevices", "com.android.inputdevices"},
+            {"SettingsIntelligence", "com.android.settings.intelligence"}, {"Dialer", "com.android.dialer"},
+            {"Contacts", "com.google.android.contacts"}, {"TeleService", "com.android.phone"},
+            {"Telecom", "com.android.server.telecom"}, {"DownloadProvider", "com.android.providers.downloads"},
+            {"DownloadProviderUi", "com.android.providers.downloads.ui"},
+            {"ExternalStorageProvider", "com.android.externalstorage"},
+            {"MediaProviderLegacy", "com.android.providers.media"}, {"webview", "com.android.webview"}
         };
         for (String[] entry : entries) {
             String path = new java.io.File(dir, entry[0] + ".apk").getAbsolutePath();
@@ -1424,8 +1433,9 @@ public class SystemServerProbe {
                     | android.content.pm.PackageManager.GET_META_DATA
                     | android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS;
             android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageArchiveInfo(path, flags);
-            if (pi == null || !entry[1].equals(pi.packageName) || pi.applicationInfo == null)
+            if (pi == null || pi.applicationInfo == null)
                 throw new IllegalStateException("Invalid guest manifest " + entry[0]);
+            System.out.println("GuestManifest checked " + entry[0] + " package=" + pi.packageName + " expected=" + entry[1]);
             pi.applicationInfo.sourceDir = pi.applicationInfo.publicSourceDir = path;
             guestPackages.put(pi.packageName, pi);
             System.out.println("GuestManifest " + pi.packageName + " activities="

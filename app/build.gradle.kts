@@ -68,12 +68,33 @@ val packageGuestFramework by tasks.registering(Sync::class) {
     val framework = guestRoot.resolve("system/framework")
     val services = framework.resolve("services.jar")
     val platform = framework.resolve("org.lineageos.platform.jar")
-    val guestApps = listOf("SystemUI", "Launcher3QuickStep", "Settings").map {
-        guestRoot.resolve("system/system_ext/priv-app/$it/$it.apk")
-    } + guestRoot.resolve("system/product/app/Jelly/Jelly.apk")
+    val guestApps = listOf(
+        "SystemUI" to guestRoot.resolve("system/system_ext/priv-app/SystemUI/SystemUI.apk"),
+        "Launcher3QuickStep" to guestRoot.resolve("system/system_ext/priv-app/Launcher3QuickStep/Launcher3QuickStep.apk"),
+        "Settings" to guestRoot.resolve("system/system_ext/priv-app/Settings/Settings.apk"),
+        "Jelly" to guestRoot.resolve("system/product/app/Jelly/Jelly.apk"),
+        "LatinIME" to guestRoot.resolve("system/product/app/LatinIME/LatinIME.apk"),
+        "PackageInstaller" to guestRoot.resolve("system/priv-app/PackageInstaller/PackageInstaller.apk"),
+        "DocumentsUI" to guestRoot.resolve("system/priv-app/DocumentsUI/DocumentsUI.apk"),
+        "SettingsProvider" to guestRoot.resolve("system/priv-app/SettingsProvider/SettingsProvider.apk"),
+        "NetworkStack" to guestRoot.resolve("system/priv-app/NetworkStack/NetworkStack.apk"),
+        "InputDevices" to guestRoot.resolve("system/priv-app/InputDevices/InputDevices.apk"),
+        "SettingsIntelligence" to guestRoot.resolve("system/product/priv-app/SettingsIntelligence/SettingsIntelligence.apk"),
+        "Dialer" to guestRoot.resolve("system/product/priv-app/Dialer/Dialer.apk"),
+        "Contacts" to guestRoot.resolve("system/product/priv-app/Contacts/Contacts.apk"),
+        "TeleService" to guestRoot.resolve("system/priv-app/TeleService/TeleService.apk"),
+        "Telecom" to guestRoot.resolve("system/priv-app/Telecom/Telecom.apk"),
+        "DownloadProvider" to guestRoot.resolve("system/priv-app/DownloadProvider/DownloadProvider.apk"),
+        "DownloadProviderUi" to guestRoot.resolve("system/priv-app/DownloadProviderUi/DownloadProviderUi.apk"),
+        "ExternalStorageProvider" to guestRoot.resolve("system/priv-app/ExternalStorageProvider/ExternalStorageProvider.apk"),
+        "MediaProviderLegacy" to guestRoot.resolve("system/priv-app/MediaProviderLegacy/MediaProviderLegacy.apk"),
+        "NetworkStack" to guestRoot.resolve("system/priv-app/NetworkStack/NetworkStack.apk"),
+        "webview" to guestRoot.resolve("system/product/app/webview/webview.apk")
+    )
     into(guestAssets)
-    into("silver/guest-apps") { from(guestApps) }
-    doFirst { guestApps.forEach { require(it.isFile) { "Missing GSI application $it" } } }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    into("silver/guest-apps") { guestApps.forEach { (name, file) -> from(file) { rename { "$name.apk" } } } }
+    doFirst { guestApps.forEach { (_, file) -> require(file.isFile) { "Missing GSI application $file" } } }
     into("silver/framework") {
         from(services, platform)
         from(zipTree(services)) { include("classes2.dex", "classes3.dex") }

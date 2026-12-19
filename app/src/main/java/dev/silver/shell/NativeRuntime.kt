@@ -271,7 +271,14 @@ object NativeRuntime {
         val version = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
         val root = File(context.filesDir, "guest-apks")
         val dir = File(root, version.toString()).apply { mkdirs() }
-        for (name in listOf("SystemUI.apk", "Launcher3QuickStep.apk", "Settings.apk", "Jelly.apk")) {
+        val apkNames = listOf(
+            "SystemUI.apk", "Launcher3QuickStep.apk", "Settings.apk", "Jelly.apk", "LatinIME.apk",
+            "PackageInstaller.apk", "DocumentsUI.apk", "SettingsProvider.apk", "NetworkStack.apk",
+            "InputDevices.apk", "SettingsIntelligence.apk", "Dialer.apk", "Contacts.apk", "TeleService.apk",
+            "Telecom.apk", "DownloadProvider.apk", "DownloadProviderUi.apk", "ExternalStorageProvider.apk",
+            "MediaProviderLegacy.apk", "webview.apk",
+        )
+        for (name in apkNames) {
             val target = File(dir, name)
             if (target.isFile && !target.canWrite() && target.length() > 0) continue
             val part = File.createTempFile(name, ".part", dir)
