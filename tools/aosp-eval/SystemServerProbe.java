@@ -2181,6 +2181,7 @@ public class SystemServerProbe {
     // --- guest command channel: <ANDROID_DATA>/root/sfs/guest-cmd, one line "<seq>|<cmd>|<arg>" ---
     // Used by adb test scripts (seq must grow between commands; e.g. epoch millis).
     static long gGuestCmdLastSeq = -1;
+    static long gSlowPollLast = 0;
     static java.io.File guestCmdFile() {
         String data = System.getenv("ANDROID_DATA");
         if (data == null || data.isEmpty()) data = "/data/user/0/dev.silver.shell/files";
@@ -2256,6 +2257,30 @@ public class SystemServerProbe {
                 });
                 return;
             }
+            if (cmd.equals("hot")) {
+                final int samples = arg.isEmpty() ? 120 : Integer.parseInt(arg.trim());
+                new Thread(() -> {
+                    Thread main = android.os.Looper.getMainLooper().getThread();
+                    java.util.Map<String, Integer> top = new java.util.HashMap<>(), deep = new java.util.HashMap<>();
+                    for (int i = 0; i < samples; i++) {
+                        StackTraceElement[] st = main.getStackTrace();
+                        boolean idle = st.length > 0 && st[st.length - 1].getMethodName().contains("nativePollOnce") && st.length <= 4;
+                        if (!idle) {
+                            for (int k = 0; k < st.length && k < 40; k++) {
+                                String f = st[k].getClassName().replaceAll("^com\\.android\\.(server|internal|systemui)", "$1") + "." + st[k].getMethodName();
+                                int lim = k == 0 ? 1 : (k < 6 ? 2 : 0);
+                                if (k < 6) deep.merge(k + ":" + f, 1, Integer::sum);
+                            }
+                            top.merge(st[0].getClassName() + "." + st[0].getMethodName(), 1, Integer::sum);
+                        }
+                        try { Thread.sleep(3L); } catch (Throwable ig) {}
+                    }
+                    System.out.println("SystemServerProbe: GuestHot samples=" + samples);
+                    top.entrySet().stream().sorted((x, y) -> y.getValue() - x.getValue()).limit(12).forEach(e -> System.out.println("SystemServerProbe: GuestHot top " + e.getValue() + " " + e.getKey()));
+                    deep.entrySet().stream().sorted((x, y) -> y.getValue() - x.getValue()).limit(30).forEach(e -> System.out.println("SystemServerProbe: GuestHot deep " + e.getValue() + " " + e.getKey()));
+                }, "silver-hot").start();
+                return;
+            }
             if (cmd.equals("gpuleaf")) { gpuLeafDiag(arg); return; }
             if (cmd.equals("gpureg")) { gGpuReceiverRegistered = false; gpuBridgeRegister(true); return; }
             if (cmd.equals("gpu")) { System.out.println("SystemServerProbe: GuestCmd gpu container=" + gGpuContainer + " root=" + gGpuRoot + " direct=" + gGpuDirect + " -> " + gpuApplyReparent()); return; }
@@ -2309,9 +2334,13 @@ public class SystemServerProbe {
                     if (gGpuDirect) gpuWatchWindows();
 
                     if (gGpuDirect && gGpuRoot != null) installNullSafeWrapper("notification", "android.app.INotificationManager");
-                    stopBiometricLoops();
-                    installHwServiceFilter();
-                    applyHostSettings();
+                    long nowMs0 = android.os.SystemClock.uptimeMillis();
+                    if (nowMs0 - gSlowPollLast > 3000L) {
+                        gSlowPollLast = nowMs0;
+                        stopBiometricLoops();
+                        installHwServiceFilter();
+                        applyHostSettings();
+                    }
                     ensureProvisioned();
                 } catch (Throwable ig) {}
                 h.postDelayed(this, 150L);
