@@ -210,3 +210,9 @@ wallpaper is blitted once on the base SurfaceView (`ensureBaseWallpaper`). Devic
 - ATMS wrapper now intercepts every `startActivit*` (including `startActivities` with Intent[]); fixes Documentsui LauncherActivity NPE in ActivityThread.handleLaunchActivity (was bypassing interception and causing `resuming main looper`). Verified Documentsui no longer restarts main looper.
 - Guest cmd `openurl <url>` opens ACTION_VIEW intent via guest resolver. Jelly receives it and shows search screen, but page content still not rendered in WebView (blank) — further WebView rendering/network debugging needed.
 - Still open: Dialer/Calendar second-round `connection is null` (framework `bindServiceCommon` NPE) caught by main-looper resume.
+
+
+## 2026-12-19 06:58 — CORRECTION on Documentsui
+- `startActivit*` ATMS interception (commit 95c1da5) did NOT eliminate the Documentsui NPE: stress shows `resumed main looper caught NullPointerException PackageItemInfo.packageName ... ActivityThread.handleLaunchActivity` on each Documentsui launch, caught by the resume loop; FilesActivity opens fine. Still an open non-fatal issue.
+- Jelly WebView content stays blank even with internet allowed (Chromium logs `BIND_EXTERNAL_SERVICE failed, calling package not owned` in Chrome_ProcessLauncherThread). Jelly UI opens only.
+- All 16 app launches SUCCESS on 95c1da5; probe alive; Dialer `connection is null` and Calendar 2nd-round `connection is null` remain non-fatal.
