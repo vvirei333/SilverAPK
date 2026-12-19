@@ -109,3 +109,59 @@ adb -s 2c0f09d9 shell 'settings put global settings_enable_monitor_phantom_procs
   2. Fix Settings blank: inspect fake Settings call/query; ensure `device_provisioned=1`; perhaps use LayerType/real fragments; test Settings and Contacts screenshots.
   3. Add Toast/host message when launchGuestActivity fails (Phone/Browser/Play Store).
   4. Commit/push remaining changes; update HANDOFF/PROGRESS.
+
+## 2026-12-19 — runbook for next agent (latest commits: 54d56a5, fd82eb5)
+- DEVICE: Realme `2c0f09d9` is currently DISCONNECTED from adb (only `HA2C7R5Q` Y700 and `a7c48a2` Redmi are visible). NEVER run adb commands against those two. Ask user to reconnect Realme; check `adb devices -l` for `2c0f09d9`.
+- Latest code: commit `fd82eb5` (build66 probe + build65 host mirror optimization). APK built at `app/build/outputs/apk/debug/app-debug.apk` (build66). Last version actually installed/verified on Realme was build64.
+- Build66 contains unverified fixes:
+  1. `makeFakeProviderHolder`: set `ProviderInfo.applicationInfo` (packageName android, uid 1000, sourceDir framework-res.apk). Before this, `ActivityThread.installProvider` / `installProviderAuthoritiesLocked` used `info.applicationInfo.uid` = null -> NPE -> `ContentResolver.acquireProvider` failed -> Settings NameValueCache got null -> `device_provisioned` default 0 -> `SettingsHomepageActivity.onCreate` called `finish()` -> blank white screen. This is the prime suspect fix for blank Settings.
+  2. Fake settings provider now logs first 12 calls: `fake call method=... key=... extras=... -> ...` and `fake query settings uri=... proj=... key=... -> ...`. Use these to verify `device_provisioned` returns `"1"`.
+- Build65 host mirror: `HostSurfaceView.refreshMirrorFrame` now uses `tileBmp.copyPixelsFromBuffer(tb)` directly (raw RGBA bytes from probe tiles) instead of Kotlin per-pixel R/B swap + `setPixels`; probe `MIRROR_PC_SLOT_COUNT=4`, poll 4 ms, `staleRefresh` bug fixed. NOT visually verified: check colors (no R/B swap) and fps during page swipes/in-app animations.
+- Step-by-step when Realme is back:
+  1. `adb -s 2c0f09d9 install -r app/build/outputs/apk/debug/app-debug.apk`
+  2. `adb -s 2c0f09d9 shell 'settings put global settings_enable_monitor_phantom_procs false; am force-stop dev.silver.shell; am start -n dev.silver.shell/.MainActivity --ez aosp true'`
+  3. Wait ~60–75 s; find latest log `ls -t /sdcard/Android/data/dev.silver.shell/files/Documents/logs/silver-*.log | head -1`; verify `virtual keyboard fix installed`, `Watchdog allowRestart=false`, `guest-ready`.
+  4. Tap Settings (drawer: swipe up 620,2000→620,600 300ms; Settings icon col2 row5 ≈ x=474,y=1957). Check log for `fake call method=... key=device_provisioned ... -> 1` / `fake query settings ...`; verify `GuestLaunch SUCCESS pkg=com.android.settings`, screenshot shows Settings categories (not white). If still white: grep logcat `adb logcat -d -v time -s ActivityThread SettingsHomepageActivity Settings` for `Unable to get context` / installProvider / "Device is not provisioned"; check if fake call log appears at all (if absent, `ContentResolver.acquireProvider` / `getContentProvider` path not hitting proxy; add logging in proxy `getContentProvider` and check `holder.provider!=null`; check `Binder.allowBlocking(gFakeProviderBinder)` in `installProviderAuthoritiesLocked` doesn't fail with local Binder).
+  5. Verify Calculator still opens/taps, Contacts opens without provider timeout/hang (empty list ok), Messaging crash does not kill probe (`resuming main looper` / `resumed main looper caught` in log; probe stays alive), BACK/HOME/REC toolbar buttons work (classloader fix in build62), FULL off PiP live preview + tap expands, VOL guest stream.
+  6. Verify build65 mirror: colors correct; probe `Mirror frame ... fps=` and host `host-surface.txt perf=`; compare fps and animations. If colors wrong, inspect `copyPixelsFromBuffer` byte order vs probe `copyPixelsToBuffer` and revert/adjust.
+  7. Test stability >3–5 min idle + interactions; probe must not exit (`grep 'probe exited'`).
+- Known remaining limitations (do not spend time now, user said "без гуглов"): Play Store (`com.android.vending` FinskyApp config fail/NPE), Browser (`org.lineageos.jelly` WebView blocked in privileged uid 1000 process), Phone (`getVoiceMailNumber READ_PHONE_STATE` via host telephony service). Fake providers return empty cursors so apps show empty data; Settings defaults served via fake call/query.
+- Unrelated pre-existing modified files in repo (do NOT commit): README.md, doublecheck_patch.dex, libsilver_aosp_stubs.so, publish_probe.dex, service_probe.dex, sui_patch.dex, runtime/skernel/host_drivers.h, tools/aosp-eval/PublishProbe.java, tools/aosp-eval/ServiceProbe.java.
+- Build commands are at top of HANDOFF.md; probe source `/tmp/aosp-eval/SystemServerProbe.java` == repo `tools/aosp-eval/SystemServerProbe.java` (keep synced; dex to both `app/src/main/assets/silver/system_server_probe.dex` and `tools/aosp-eval/system_server_probe.dex`).
+
+## 2026-12-19 (builds 70+) — GPU-direct output + guest apps (commits 1ae4987, 9057ae8, ace2a4f)
+
+**GPU-direct (CPU no longer composes frames).** Host `GpuBridge.kt` creates a container layer
+`silver-guest-root` under the Activity window (`ViewRootImpl.mSurfaceControl`, layer -1) and hands it to the
+probe: probe broadcasts `dev.silver.shell.GPU_REQUEST` through the HOST AMS (`broadcastIntentWithFeature`,
+binder in hidden `Intent.putExtra(String, IBinder)`), host receiver replies via
+`IIntentReceiver$Stub.performReceive`. Probe reparents its WMS `DisplayContent.mSurfaceControl` into it
+(layerStack 0), scales by `sfs/gpu-rect`, writes `sfs/gpu-active`. Host overlay stays transparent; the GSI
+wallpaper is blitted once on the base SurfaceView (`ensureBaseWallpaper`). Device needs
+`settings put global hidden_api_policy 1` and host `VMRuntime.setHiddenApiExemptions`.
+- `gpuWatchWindows()` (poll loop): for Launcher3 / `GuestApp:<pkg>` logs the visibility chain, force-shows a
+  hidden `Leaf`/window (`setVisibleRequested`, `performShowLocked`), fixes ViewRootImpl visibility and clears the
+  SF HIDDEN flag on the whole chain (`gpuForceShowChain`) — WMS keeps hiding these token-less overlay windows
+  after SystemUI shade transitions. `guest-ready` is now written when the bridge attaches (before: only inside
+  the launcher "hidden" repair path → host could sit on "Booting 94%" forever).
+- Compile stubs: `shadow/stub/android/app/{Instrumentation,IAppTask}.java` (+ `IIntentReceiver`), compiled into
+  `shadow/stubout`; **stubout must precede android.jar on javac classpath** (`/tmp/svdbg/build.sh`).
+
+**Guest apps.** All launched in-process via `launchGuestActivity` (no task/ActivityRecord). Fixed so far:
+- Settings white screen = `finish()` because `device_provisioned/user_setup_complete` were 0 for the app
+  identity (`ensureProvisioned` writes them via system + `createPackageContext("com.android.settings")`, and
+  the fake settings map ignores writes of 0) and because `isTaskRoot()==false` ("Activity has been started,
+  finishing"): `forceTaskRoot` proxies `Activity.mWindowControllerCallback`.
+- `Activity.mMainThread` is set, `ActivityThread.mInstrumentation` = `GuestInstrumentation`: app
+  `startActivity` → `launchGuestActivity` of the target (BACK walks `gGuestBackStack`).
+- `finish()` from apps: an `ActivityClientRecord` is registered for our token (guest ATM's `ActivityResultItem`
+  no longer kills the main loop). `AppBindData` is bound temporarily (appInfo + LoadedApk) so
+  `AppGlobals.getInitialPackage()` is non-null (Files `TaskDescription` icon crash).
+- Fake local services: `iphonesubinfo` (Dialer voicemail permission crash). Fake `isms/isub`-like names that do
+  not exist on this ROM are skipped (`ISms`, `ISimPhoneBook`, `IEuiccController` not found).
+- Verified launching with content: Settings, Clock, Contacts, Messaging, Calculator, Dialer, Files (→ FilesActivity).
+- **Still failing:** Calendar/Etar — guest NMS `getNotificationChannels` returns null (`PreferencesHelper`
+  record creation tried for all uids; the app's call evidently reaches a different NMS path/instance).
+- Known: guest hammers `IBiometricsFingerprint` HAL (hwservicemanager log flood, thousands/s) from the main
+  thread; hwservidemanager spam is host-side. Not fixed yet.
+- Helper scripts: `/tmp/svdbg/{build.sh,g.sh,cmd.sh,threads.sh}` (`cmd.sh tree|launch|back|home|dump|...`).
