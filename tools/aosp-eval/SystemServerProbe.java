@@ -1574,6 +1574,98 @@ public class SystemServerProbe {
         }
         throw new android.content.pm.PackageManager.NameNotFoundException(cn.flattenToShortString());
     }
+
+    static android.content.pm.ActivityInfo guestReceiverInfo(android.content.ComponentName cn) throws Exception {
+        android.content.pm.PackageInfo pi = guestPackages.get(cn.getPackageName());
+        if (pi != null && pi.receivers != null) for (android.content.pm.ActivityInfo declaration : pi.receivers) {
+            if (cn.getClassName().equals(declaration.name)) {
+                android.content.pm.ActivityInfo result = new android.content.pm.ActivityInfo(declaration);
+                result.applicationInfo = guestApplicationInfo(pi.packageName, hostApplicationInfo(pi.packageName));
+                return result;
+            }
+        }
+        throw new android.content.pm.PackageManager.NameNotFoundException(cn.flattenToShortString());
+    }
+
+    static android.content.pm.ServiceInfo guestServiceInfo(android.content.ComponentName cn) throws Exception {
+        android.content.pm.PackageInfo pi = guestPackages.get(cn.getPackageName());
+        if (pi != null && pi.services != null) for (android.content.pm.ServiceInfo declaration : pi.services) {
+            if (cn.getClassName().equals(declaration.name)) {
+                android.content.pm.ServiceInfo result = new android.content.pm.ServiceInfo(declaration);
+                result.applicationInfo = guestApplicationInfo(pi.packageName, hostApplicationInfo(pi.packageName));
+                return result;
+            }
+        }
+        throw new android.content.pm.PackageManager.NameNotFoundException(cn.flattenToShortString());
+    }
+
+    static android.content.pm.ProviderInfo guestProviderInfo(android.content.ComponentName cn) throws Exception {
+        android.content.pm.PackageInfo pi = guestPackages.get(cn.getPackageName());
+        if (pi != null && pi.providers != null) for (android.content.pm.ProviderInfo declaration : pi.providers) {
+            if (cn.getClassName().equals(declaration.name)) {
+                android.content.pm.ProviderInfo result = new android.content.pm.ProviderInfo(declaration);
+                result.applicationInfo = guestApplicationInfo(pi.packageName, hostApplicationInfo(pi.packageName));
+                return result;
+            }
+        }
+        throw new android.content.pm.PackageManager.NameNotFoundException(cn.flattenToShortString());
+    }
+
+    static android.content.pm.ResolveInfo guestResolveInfo(android.content.pm.ResolveInfo original,
+            String componentKind) {
+        if (original == null) return null;
+        try {
+            android.os.Parcel parcel = android.os.Parcel.obtain();
+            android.content.pm.ResolveInfo result;
+            try {
+                original.writeToParcel(parcel, 0);
+                parcel.setDataPosition(0);
+                result = android.content.pm.ResolveInfo.CREATOR.createFromParcel(parcel);
+            } finally { parcel.recycle(); }
+            android.content.ComponentName cn;
+            if ("service".equals(componentKind) && result.serviceInfo != null)
+                cn = new android.content.ComponentName(result.serviceInfo.packageName, result.serviceInfo.name);
+            else if ("provider".equals(componentKind) && result.providerInfo != null)
+                cn = new android.content.ComponentName(result.providerInfo.packageName, result.providerInfo.name);
+            else if (result.activityInfo != null)
+                cn = new android.content.ComponentName(result.activityInfo.packageName, result.activityInfo.name);
+            else return original;
+            if (!guestPackages.containsKey(cn.getPackageName())) return original;
+            if ("service".equals(componentKind)) result.serviceInfo = guestServiceInfo(cn);
+            else if ("provider".equals(componentKind)) result.providerInfo = guestProviderInfo(cn);
+            else if ("receiver".equals(componentKind)) result.activityInfo = guestReceiverInfo(cn);
+            else result.activityInfo = guestActivityInfo(cn);
+            return result;
+        } catch (Throwable ignored) { return original; }
+    }
+
+    static Object overlayGuestResolveSlice(Object base, String componentKind) {
+        if (base == null) return null;
+        try {
+            Class<?> sliceClass = Class.forName("android.content.pm.ParceledListSlice");
+            Object value = sliceClass.getMethod("getList").invoke(base);
+            if (!(value instanceof java.util.List)) return base;
+            java.util.ArrayList<Object> merged = new java.util.ArrayList<>(((java.util.List) value).size());
+            for (Object item : (java.util.List) value) {
+                if (item instanceof android.content.pm.ResolveInfo)
+                    merged.add(guestResolveInfo((android.content.pm.ResolveInfo) item, componentKind));
+                else if (item instanceof android.content.pm.ProviderInfo && "provider".equals(componentKind)) {
+                    android.content.pm.ProviderInfo pi = (android.content.pm.ProviderInfo) item;
+                    try { merged.add(guestProviderInfo(new android.content.ComponentName(pi.packageName, pi.name))); }
+                    catch (Throwable ignored) { merged.add(item); }
+                } else merged.add(item);
+            }
+            return sliceClass.getConstructor(java.util.List.class).newInstance(merged);
+        } catch (Throwable t) {
+            System.out.println("GuestPackageRegistry resolve overlay FAIL kind=" + componentKind + " :: " + t);
+            return base;
+        }
+    }
+
+    static android.content.pm.ResolveInfo overlayGuestResolve(android.content.pm.ResolveInfo base,
+            String componentKind) {
+        return guestResolveInfo(base, componentKind);
+    }
     static volatile Object gGuestActivity;
     static volatile Object gGuestDecor;
     static volatile String gGuestPkg = "";
@@ -5947,6 +6039,11 @@ public class SystemServerProbe {
             return hm.invoke(hpm, a);
         } catch (Throwable t) { return null; }
     }
+    static Object invokePackageManager(Object packageManager, java.lang.reflect.Method method,
+            Object[] args) throws Throwable {
+        try { return method.invoke(packageManager, args); }
+        catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+    }
     static IBinder wrapPackageService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.content.pm.PackageManager").getClassLoader();
@@ -5989,10 +6086,34 @@ public class SystemServerProbe {
                 }
                 if (name.equals("getInstalledPackages") || name.equals("getInstalledApplications")) {
                     Object base;
-                    try { base = m.invoke(real, a); }
-                    catch (java.lang.reflect.InvocationTargetException ite) { base = invokeHostPm(m, a); }
+                    try { base = invokePackageManager(real, m, a); }
+                    catch (Throwable failure) { base = invokeHostPm(m, a); }
                     return addGuestPackagesToSlice(base, name.equals("getInstalledApplications"));
                 }
+                if (name.equals("queryIntentActivities") || name.equals("queryIntentActivityOptions"))
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "activity");
+                if (name.equals("queryIntentReceivers"))
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "receiver");
+                if (name.equals("queryIntentServices"))
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "service");
+                if (name.equals("queryIntentContentProviders") || name.equals("queryContentProviders"))
+                    return overlayGuestResolveSlice(invokePackageManager(real, m, a), "provider");
+                if (name.equals("resolveIntent") || name.equals("resolveActivity"))
+                    return overlayGuestResolve((android.content.pm.ResolveInfo) invokePackageManager(real, m, a), "activity");
+                if (name.equals("resolveService"))
+                    return overlayGuestResolve((android.content.pm.ResolveInfo) invokePackageManager(real, m, a), "service");
+                if (name.equals("getServiceInfo") && a != null && a.length > 0
+                        && a[0] instanceof android.content.ComponentName
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName()))
+                    return guestServiceInfo((android.content.ComponentName) a[0]);
+                if (name.equals("getReceiverInfo") && a != null && a.length > 0
+                        && a[0] instanceof android.content.ComponentName
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName()))
+                    return guestReceiverInfo((android.content.ComponentName) a[0]);
+                if (name.equals("getProviderInfo") && a != null && a.length > 0
+                        && a[0] instanceof android.content.ComponentName
+                        && guestPackages.containsKey(((android.content.ComponentName) a[0]).getPackageName()))
+                    return guestProviderInfo((android.content.ComponentName) a[0]);
                 if (a != null && a.length > 0 && a[0] instanceof String
                         && guestPackages.containsKey((String) a[0])) {
                     String packageName = (String) a[0];
