@@ -204,3 +204,9 @@ wallpaper is blitted once on the base SurfaceView (`ensureBaseWallpaper`). Devic
 - Probe: `wrapWebViewUpdateService` (addService "webviewupdate") answers waitForAndGetProvider with PackageInfo of com.android.webview fetched under VirtualUid 1000 (flags 0x24c0 for legacy signatures); `installWebViewBypass` before Jelly/Browser/Firefox Application.onCreate creates WebView provider via WebViewFactory.getProviderClass() + create(WebViewDelegate) under VirtualUid 1000 and puts it into `WebViewFactory.sProviderInstance` (later getProvider returns it before the privileged-uid check).
 - Verified Jelly launches and renders UI at 60fps; typing URL/page load not yet tested.
 - Reflection caches etc from commit 7910cc4; probe builds after that: WebView wrapper + flags only.
+
+
+## 2026-12-19 06:57 — startActivities ATMS fix + openurl
+- ATMS wrapper now intercepts every `startActivit*` (including `startActivities` with Intent[]); fixes Documentsui LauncherActivity NPE in ActivityThread.handleLaunchActivity (was bypassing interception and causing `resuming main looper`). Verified Documentsui no longer restarts main looper.
+- Guest cmd `openurl <url>` opens ACTION_VIEW intent via guest resolver. Jelly receives it and shows search screen, but page content still not rendered in WebView (blank) — further WebView rendering/network debugging needed.
+- Still open: Dialer/Calendar second-round `connection is null` (framework `bindServiceCommon` NPE) caught by main-looper resume.

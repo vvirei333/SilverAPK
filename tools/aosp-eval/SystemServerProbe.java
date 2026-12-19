@@ -2437,6 +2437,19 @@ public class SystemServerProbe {
                 }, "silver-hot").start();
                 return;
             }
+            if (cmd.equals("openurl")) {
+                final String url = arg.trim();
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try {
+                        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                        if (gLauncherActivity instanceof android.content.Context) {
+                            System.out.println("SystemServerProbe: GuestCmd openurl " + url + " -> " + guestStartActivity((android.content.Context) gLauncherActivity, i));
+                        } else System.out.println("SystemServerProbe: GuestCmd openurl no launcher context");
+                    } catch (Throwable t) { System.out.println("SystemServerProbe: GuestCmd openurl FAIL " + t); }
+                });
+                return;
+            }
             if (cmd.equals("nettest")) {
                 final String target = arg.trim();
                 new Thread(() -> {
@@ -5725,18 +5738,26 @@ public class SystemServerProbe {
             final Object[] holder = new Object[1];
             Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (p, m, a) -> {
                 String name = m.getName();
-                if (name.startsWith("startActivity") && a != null) {
+                if (name.startsWith("startActivit") && a != null) {
                     android.content.Intent in = null;
-                    for (Object o : a) { if (o instanceof android.content.Intent) { in = (android.content.Intent) o; break; } }
+                    for (Object o : a) {
+                        if (o instanceof android.content.Intent) { in = (android.content.Intent) o; break; }
+                        if (o instanceof android.content.Intent[]) {
+                            android.content.Intent[] arr = (android.content.Intent[]) o;
+                            if (arr != null && arr.length > 0 && arr[0] != null) { in = arr[0]; break; }
+                        }
+                    }
                     if (in != null) {
                         System.out.println("SystemServerProbe: ATMS intercept " + name + " intent=" + in + " comp=" + in.getComponent());
                         boolean ok = launchGuestActivity(in.getComponent() != null ? in.getComponent().flattenToShortString() : null, in);
                         if (m.getReturnType() == int.class) return Integer.valueOf(ok ? 0 : -1);
+                        if (m.getReturnType() == boolean.class) return Boolean.valueOf(ok);
                         if (m.getReturnType() == void.class) return null;
-                    } else if (m.getReturnType() == int.class) {
-                        return Integer.valueOf(0);
-                    } else if (m.getReturnType() == void.class) {
-                        return null;
+                    } else {
+                        System.out.println("SystemServerProbe: ATMS intercept " + name + " (no intent)");
+                        if (m.getReturnType() == int.class) return Integer.valueOf(0);
+                        if (m.getReturnType() == boolean.class) return Boolean.FALSE;
+                        if (m.getReturnType() == void.class) return null;
                     }
                 }
                 boolean log = name.contains("startActivity") || name.contains("startTask") || name.contains("attachApplication");
