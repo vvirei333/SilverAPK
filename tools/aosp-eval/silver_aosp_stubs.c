@@ -82,6 +82,10 @@ static jstring hook_system_properties_native_get(JNIEnv *env, jclass clazz, jstr
     jstring out = NULL;
     if (strcmp(k, "ro.frp.pst") == 0) {
         out = (*env)->NewStringUTF(env, "/data/user/0/dev.silver.shell/files/fake_frp");
+    } else if (strcmp(k, "debug.hwui.renderer") == 0 || strcmp(k, "ro.hwui.renderer") == 0) {
+        out = (*env)->NewStringUTF(env, "skiavk");
+    } else if (strcmp(k, "debug.hwui.use_vulkan") == 0 || strcmp(k, "ro.hwui.use_vulkan") == 0) {
+        out = (*env)->NewStringUTF(env, "true");
     } else {
         char buf[256]; buf[0] = 0;
         int len = __system_property_get(k, buf);
@@ -100,6 +104,8 @@ static jboolean hook_system_properties_native_get_boolean(JNIEnv *env, jclass cl
     jboolean out = def;
     if (strcmp(k, "ro.gsid.image_running") == 0) {
         out = JNI_FALSE;
+    } else if (strcmp(k, "debug.hwui.use_vulkan") == 0 || strcmp(k, "ro.hwui.use_vulkan") == 0) {
+        out = JNI_TRUE;
     } else {
         char buf[256]; buf[0] = 0;
         int len = __system_property_get(k, buf);

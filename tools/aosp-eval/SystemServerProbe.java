@@ -137,6 +137,28 @@ public class SystemServerProbe {
     // WMS. Log when their visibility chain changes and force a surface show if WMS hid the window itself.
     static String gGpuWatchSig = "";
     static long gGpuWatchLast;
+    static volatile boolean gGuestAnimStarted = false;
+    static boolean guestAppWindowShown() {
+        if (gGuestActivity == null) return false;
+        try {
+            Object wms = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "window");
+            java.lang.reflect.Field mf = findFieldRecursive(wms, "mWindowMap");
+            java.util.Map map = mf == null ? null : (java.util.Map) mf.get(wms);
+            if (map == null) return false;
+            String t = "GuestApp:" + gGuestPkg;
+            for (Object ws : map.values()) {
+                Object lp = getFieldRecursive(ws, "mAttrs");
+                if (!(lp instanceof android.view.WindowManager.LayoutParams)) continue;
+                if (!t.equals(String.valueOf(((android.view.WindowManager.LayoutParams) lp).getTitle()))) continue;
+                java.lang.reflect.Field hasF = findFieldRecursive2(ws.getClass(), "mHasSurface");
+                java.lang.reflect.Field hidF = findFieldRecursive2(ws.getClass(), "mHidden");
+                boolean hs = hasF != null && hasF.getBoolean(ws);
+                boolean hid = hidF != null && hidF.getBoolean(ws);
+                return hs && !hid;
+            }
+        } catch (Throwable ig) {}
+        return false;
+    }
     static Object gpuWindowParent(Object wc) {
         try {
             java.lang.reflect.Method m = findMethodRecursive(wc.getClass(), "getParent");
@@ -224,13 +246,14 @@ public class SystemServerProbe {
                 String tb = line.substring(0, s1), k = line.substring(s1 + 1, e), v = line.substring(e + 1).trim();
                 if (isProvisionKey(k)) continue;
                 if (k.equals("screen_off_timeout") || k.equals("stay_on_while_plugged_in")) continue;
+                if (k.equals("ui_night_mode")) v = "2";
                 if (!tb.equals("config")) {
                     if (!v.equals(gFakeSettings.get(k))) {
                         gFakeSettings.put(k, v);
                         sb.append(tb).append('.').append(k).append('=').append(v).append(' ');
                     }
                 } else if (k.equals("fontScale")) fontScale = Float.parseFloat(v);
-                else if (k.equals("night")) night = Integer.parseInt(v);
+                else if (k.equals("night")) night = 1; // guest dark theme: Launcher3 drawer labels light-on-dark
             }
             gHostSettingsApplied = txt;
             System.out.println("SystemServerProbe: HostSettings applied " + sb + "fontScale=" + fontScale + " night=" + night);
@@ -239,12 +262,14 @@ public class SystemServerProbe {
     }
     // Host control-window settings for the guest (internet/bluetooth/other overrides).
     static String gGuestSettingsApplied = "";
+    static volatile boolean gGuestInternetEnabled = false;
     static void applyGuestSettings() {
         try {
             java.io.File f = gpuStateFile("guest-settings.txt");
             if (!f.isFile()) return;
             String txt = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
             StringBuilder sb = new StringBuilder();
+            boolean internetOn = false;
             for (String line : txt.split("\n")) {
                 int e = line.indexOf('=');
                 if (e <= 0) continue;
@@ -252,6 +277,7 @@ public class SystemServerProbe {
                 if (k.isEmpty()) continue;
                 if (k.equals("internet")) {
                     boolean on = v.equals("1");
+                    internetOn = on;
                     gFakeSettings.put("wifi_on", on ? "1" : "0");
                     gFakeSettings.put("mobile_data", on ? "1" : "0");
                     gFakeSettings.put("airplane_mode_on", on ? "0" : "1");
@@ -264,6 +290,7 @@ public class SystemServerProbe {
                 }
                 sb.append(k).append('=').append(v).append(' ');
             }
+            gGuestInternetEnabled = internetOn;
             if (!txt.equals(gGuestSettingsApplied)) {
                 gGuestSettingsApplied = txt;
                 System.out.println("SystemServerProbe: GuestSettings applied " + sb);
@@ -275,7 +302,6 @@ public class SystemServerProbe {
     static void applyGuestConfiguration(float fontScale, int night) {
         try {
             if (fontScale <= 0f) fontScale = 1f;
-            if (fontScale == gGuestFontScale && night == gGuestNight) return;
             gGuestFontScale = fontScale; gGuestNight = night;
             Object at = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null);
             Object sysCtx = at == null ? null : at.getClass().getMethod("getSystemContext").invoke(at);
@@ -291,6 +317,13 @@ public class SystemServerProbe {
                 android.content.Context c2 = c;
                 for (int i = 0; i < 4 && c2 != null; i++) { ctxs.add(c2); c2 = c2 instanceof android.content.ContextWrapper ? ((android.content.ContextWrapper) c2).getBaseContext() : null; }
             }
+            try {
+                android.content.res.Configuration sysCfg = new android.content.res.Configuration(android.content.res.Resources.getSystem().getConfiguration());
+                sysCfg.fontScale = fontScale;
+                if (night >= 0) sysCfg.uiMode = (sysCfg.uiMode & ~android.content.res.Configuration.UI_MODE_NIGHT_MASK) | (night == 1 ? android.content.res.Configuration.UI_MODE_NIGHT_YES : android.content.res.Configuration.UI_MODE_NIGHT_NO);
+                java.lang.reflect.Method applyRes = findMethodRecursive(at.getClass(), "applyConfigurationToResources", android.content.res.Configuration.class);
+                if (applyRes != null) { applyRes.invoke(at, sysCfg); System.out.println("SystemServerProbe: GuestConfiguration global uiMode=0x" + Integer.toHexString(sysCfg.uiMode)); }
+            } catch (Throwable tg) { System.out.println("SystemServerProbe: GuestConfiguration global FAIL " + tg); }
             int n = 0;
             for (Object o : ctxs) {
                 if (!(o instanceof android.content.Context)) continue;
@@ -321,6 +354,68 @@ public class SystemServerProbe {
         } catch (Throwable t) {}
         return null;
     }
+    static volatile boolean gShadeWasOpen = false;
+    static volatile boolean gShadeFastWatch = false;
+    static void startShadeFastWatch() {
+        if (gShadeFastWatch) return;
+        gShadeFastWatch = true;
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            int idle = 0;
+            @Override public void run() {
+                try {
+                    float f = shadeExpandedFraction();
+                    if (f > 0.001f || idle < 8) {
+                        if (f > 0.001f) { idle = 0; gShadeWasOpen = true; }
+                        gGpuWatchLast = 0;
+                        gpuWatchWindows();
+                        if (f <= 0.001f) idle++;
+                        h.postDelayed(this, 45L);
+                    } else {
+                        gShadeWasOpen = false;
+                        gShadeFastWatch = false;
+                    }
+                } catch (Throwable ig) { gShadeFastWatch = false; }
+            }
+        }, 45L);
+    }
+    static void scheduleShadeCloseWatch() {
+        startShadeFastWatch();
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            int n = 0;
+            @Override public void run() {
+                try {
+                    float f = shadeExpandedFraction();
+                    if (f <= 0.001f) {
+                        gGpuWatchLast = 0;
+                        gpuWatchWindows();
+                        if (++n < 3) h.postDelayed(this, 70L);
+                    } else if (n < 30) {
+                        h.postDelayed(this, 55L);
+                    }
+                } catch (Throwable ig) {}
+            }
+        }, 70L);
+    }
+    static float shadeExpandedFraction() {
+        try {
+            Object panel = getShadePanel();
+            if (panel != null) {
+                try {
+                    Object v = panel.getClass().getMethod("getExpandedFraction").invoke(panel);
+                    if (v instanceof Float) return ((Float) v).floatValue();
+                } catch (Throwable ig) {}
+            }
+            if (gShadeController != null) {
+                Object v = shadeFindField(gShadeController, "mExpandedFraction");
+                if (v instanceof Float) return ((Float) v).floatValue();
+                Object ev = shadeFindField(gShadeController, "mExpandedVisible");
+                if (ev instanceof Boolean && ((Boolean) ev).booleanValue()) return 1f;
+            }
+        } catch (Throwable ig) {}
+        return 0f;
+    }
     static void gpuWatchWindows() {
         try {
             long now = android.os.SystemClock.uptimeMillis();
@@ -331,13 +426,31 @@ public class SystemServerProbe {
             java.util.Map map = mf == null ? null : (java.util.Map) mf.get(wms);
             if (map == null) return;
             StringBuilder sb = new StringBuilder();
+            final boolean shadeOver = false; // keep the wanted window visible behind the shade; fast watcher repairs every 45 ms during shade transitions
             for (Object ws : map.values()) {
                 Object lpObj = getFieldRecursive(ws, "mAttrs");
                 if (!(lpObj instanceof android.view.WindowManager.LayoutParams)) continue;
                 String title = String.valueOf(((android.view.WindowManager.LayoutParams) lpObj).getTitle());
                 if (!title.equals("Launcher3") && !title.startsWith("GuestApp:")) continue;
                 sb.append('[').append(title);
-                boolean want = gGuestActivity == null ? title.equals("Launcher3") : title.equals("GuestApp:" + gGuestPkg);
+                boolean guestShown = guestAppWindowShown();
+                boolean want;
+                if (title.equals("Launcher3")) want = gGuestActivity == null || !guestShown;
+                else want = gGuestActivity != null && title.equals("GuestApp:" + gGuestPkg);
+                if (want && guestShown && !shadeOver && title.startsWith("GuestApp:") && !gGuestAnimStarted) {
+                    gGuestAnimStarted = true;
+                    try {
+                        if (gGuestDecor instanceof android.view.View) {
+                            android.view.View dv = (android.view.View) gGuestDecor;
+                            dv.setPivotX(620f); dv.setPivotY(1386f);
+                            dv.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(280L)
+                                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.8f))
+                                    .withEndAction(() -> { try { System.out.println("SystemServerProbe: GuestLaunch anim-in done " + title); } catch (Throwable ig) {} })
+                                    .start();
+                            System.out.println("SystemServerProbe: GuestLaunch anim-in start " + title);
+                        }
+                    } catch (Throwable ig) {}
+                }
                 boolean forced = false;
                 java.lang.reflect.Method isv = findMethodRecursive(ws.getClass(), "isVisible");
                 sb.append(" vis=").append(isv == null ? "?" : isv.invoke(ws));
@@ -358,7 +471,7 @@ public class SystemServerProbe {
                       .append('/').append(pr == null ? "?" : pr.invoke(p));
                     // Ancestor container (leaf / token) was hidden by WMS/shell while the window
                     // is the one we want on screen: force its visibility request back on.
-                    if (want && pr != null && Boolean.FALSE.equals(pr.invoke(p)) && !nm.startsWith("WindowToken")
+                    if (want && !shadeOver && pr != null && Boolean.FALSE.equals(pr.invoke(p)) && !nm.startsWith("WindowToken")
                             && !nm.startsWith("Display")) {
                         java.lang.reflect.Method sr = findMethodRecursive(p.getClass(), "setVisibleRequested", boolean.class);
                         if (sr != null) { sr.setAccessible(true); sr.invoke(p, Boolean.TRUE); sb.append(" FORCE-SHOW(").append(nm).append(')'); forced = true; }
@@ -367,7 +480,7 @@ public class SystemServerProbe {
                 // Client side: if WMS hid the window earlier, ViewRootImpl may still believe it is
                 // invisible/stopped and never draws again. Force it back to visible.
                 Object vrW = findViewRootByTitle(title);
-                if (want && vrW != null) {
+                if (want && !shadeOver && vrW != null) {
                     Object appVis = getFieldRecursive(vrW, "mAppVisible");
                     Object stp = getFieldRecursive(vrW, "mStopped");
                     Object dvv = getFieldRecursive(vrW, "mView");
@@ -385,7 +498,7 @@ public class SystemServerProbe {
                 sb.append(']');
                 // SF still reports the chain hidden while WMS/VRI believe it is visible: clear the
                 // HIDDEN flag on every layer from the window up to the display root ourselves.
-                if (want && !Boolean.FALSE.equals(isv == null ? null : isv.invoke(ws))) {
+                if (want && !shadeOver && !Boolean.FALSE.equals(isv == null ? null : isv.invoke(ws))) {
                     int n = gpuForceShowChain(ws, vrW);
                     if (n > 0) { sb.append(" SF-SHOW(").append(n).append(')'); gGpuSfShow = true; }
                 }
@@ -393,17 +506,18 @@ public class SystemServerProbe {
                 java.lang.reflect.Field hidF = findFieldRecursive2(ws.getClass(), "mHidden");
                 java.lang.reflect.Field polF = findFieldRecursive2(ws.getClass(), "mPolicyVisibility");
                 boolean polBad = polF != null && polF.getInt(ws) != 3;
-                boolean shadeOver = title.equals("Launcher3") && isShadeExpanded();
                 if (shadeOver) {
-                    // Launcher3 under an expanded notification shade legitimately loses policy visibility
-                    // (mPolicyVisibility=2); forcing it back every 500 ms just caused repair churn.
+                    // Under an expanded/animating shade every app/launcher window legitimately loses
+                    // policy visibility (mPolicyVisibility=2). Forcing it back fought WMS transitions
+                    // and made the screen flash to the host wallpaper when the shade closed.
+                    if (want) sb.append(" SHADE-OPEN");
                 } else if (want && hidF != null && hidF.getBoolean(ws)) {
                     if (title.equals("Launcher3")) repairLauncherWindowVisibility(); else repairGuestWindowVisibility(title);
                     sb.append(" REPAIRED");
                     forced = true;
                 } else if (want && polBad) {
                     try { polF.setAccessible(true); polF.setInt(ws, 3); } catch (Throwable ig) {}
-                    repairLauncherWindowVisibility();
+                    if (title.equals("Launcher3")) repairLauncherWindowVisibility(); else repairGuestWindowVisibility(title);
                     sb.append(" POLICY-REPAIRED");
                     forced = true;
                 }
@@ -1549,6 +1663,16 @@ public class SystemServerProbe {
     static java.lang.reflect.Field findFieldRecursive2(Class<?> c, String name) {
         return cachedField(c, name);
     }
+    static Object hostPackageManager() {
+        try {
+            Object hostSm = gHostServiceManager;
+            if (hostSm == null) return null;
+            Object b = hostSm.getClass().getMethod("getService", String.class).invoke(hostSm, "package");
+            if (!(b instanceof IBinder)) return null;
+            Class<?> stub = Class.forName("android.content.pm.IPackageManager$Stub");
+            return stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+        } catch (Throwable t) { return null; }
+    }
     static volatile long gLauncherStartedMs = 0, gLauncherResumedMs = 0;
     static final boolean gDeferredTestBypass = false;
     static volatile String gDeferredGuestSpec = null;
@@ -1629,8 +1753,22 @@ public class SystemServerProbe {
             c.printStackTrace(System.out);
         }
     }
+    static void scheduleGuestAppearWatch(final String pkgAtStart) {
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            int n = 0;
+            @Override public void run() {
+                try {
+                    if (gGuestActivity == null || !pkgAtStart.equals(gGuestPkg)) return;
+                    if (guestAppWindowShown()) { gGpuWatchLast = 0; gpuWatchWindows(); return; }
+                    if (n++ < 80) h.postDelayed(this, 20L);
+                } catch (Throwable ig) {}
+            }
+        }, 20L);
+    }
     static boolean launchGuestActivity(String spec, android.content.Intent incoming) {
         if (gGuestLaunchBusy) return false;
+        flushPendingGuestRemoval();
         // Launching a guest app while Launcher3's launcher-loader is still starting up races its
         // Application/model init and can kill launcher-loader (empty desktop). Queue the launch.
         if (gGuestActivity == null && !gDeferredTestBypass && gDeferredSinceMs == 0 && !launcherReadyForGuestLaunch()
@@ -1696,10 +1834,22 @@ public class SystemServerProbe {
             if (actInfoObj == null && gLauncherActivity instanceof android.content.Context) {
                 try { actInfoObj = ((android.content.Context) gLauncherActivity).getPackageManager().getActivityInfo(cn, 0); } catch (Throwable ta2) { System.out.println("SystemServerProbe: GuestLaunch host getActivityInfo FAIL " + ta2); }
             }
+            if (actInfoObj == null) {
+                try {
+                    Object hpm = hostPackageManager();
+                    if (hpm != null) actInfoObj = ipmCls.getMethod("getActivityInfo", android.content.ComponentName.class, long.class, int.class).invoke(hpm, cn, 0L, 0);
+                } catch (Throwable ta3) { System.out.println("SystemServerProbe: GuestLaunch hostPM getActivityInfo FAIL " + ta3); }
+            }
             if (!(actInfoObj instanceof android.content.pm.ActivityInfo)) { System.out.println("SystemServerProbe: GuestLaunch no ActivityInfo for " + cn); return false; }
             android.content.pm.ActivityInfo actInfo = (android.content.pm.ActivityInfo) actInfoObj;
             if (actInfo.applicationInfo == null) {
                 try { actInfo.applicationInfo = (android.content.pm.ApplicationInfo) ipmCls.getMethod("getApplicationInfo", String.class, long.class, int.class).invoke(pm, pkg, 0L, 0); } catch (Throwable ta) { }
+                if (actInfo.applicationInfo == null) {
+                    try {
+                        Object hpm = hostPackageManager();
+                        if (hpm != null) actInfo.applicationInfo = (android.content.pm.ApplicationInfo) ipmCls.getMethod("getApplicationInfo", String.class, long.class, int.class).invoke(hpm, pkg, 0L, 0);
+                    } catch (Throwable ta2) { System.out.println("SystemServerProbe: GuestLaunch hostPM getApplicationInfo FAIL " + ta2); }
+                }
             }
             android.content.pm.ApplicationInfo appInfo = actInfo.applicationInfo;
             if (appInfo == null) { System.out.println("SystemServerProbe: GuestLaunch no ApplicationInfo pkg=" + pkg); return false; }
@@ -1740,13 +1890,16 @@ public class SystemServerProbe {
                 try {
                     android.content.Context gBase = app.getBaseContext();
                     android.content.Context gDp = gBase.createDeviceProtectedStorageContext();
-                    java.lang.reflect.Field mb = findFieldRecursive(app, "mBase");
-                    if (mb != null) mb.set(app, gDp);
-                    if (gDp.getApplicationContext() != app) {
-                        java.lang.reflect.Field loc = findFieldRecursive(gDp, "mOuterContext");
-                        if (loc != null) loc.set(gDp, app);
+                    boolean webViewApp = "org.lineageos.jelly".equals(pkg) || "com.silver.aosptest".equals(pkg) || "com.android.browser".equals(pkg) || "org.mozilla.firefox".equals(pkg);
+                    if (!webViewApp) {
+                        java.lang.reflect.Field mb = findFieldRecursive(app, "mBase");
+                        if (mb != null) mb.set(app, gDp);
+                        if (gDp.getApplicationContext() != app) {
+                            java.lang.reflect.Field loc = findFieldRecursive(gDp, "mOuterContext");
+                            if (loc != null) loc.set(gDp, app);
+                        }
                     }
-                    System.out.println("SystemServerProbe: GuestLaunch ctx " + ctxDiag("gBase", gBase) + " " + ctxDiag("gDp", gDp) + " " + ctxDiag("gApp", app));
+                    System.out.println("SystemServerProbe: GuestLaunch ctx " + ctxDiag("gBase", gBase) + " " + ctxDiag("gDp", gDp) + " " + ctxDiag("gApp", app) + (webViewApp ? " (credential base for WebView)" : ""));
                 } catch (Throwable td) { System.out.println("SystemServerProbe: GuestLaunch dp context FAIL " + td); }
                 gGuestApps.put(pkg, new Object[]{loadedApk, app});
                 guestSetInitialApplication(app);
@@ -1761,7 +1914,8 @@ public class SystemServerProbe {
             }
             gGuestApp = app;
             try { guestSetInitialApplication(app); } catch (Throwable ig) {}
-            if ("org.lineageos.jelly".equals(pkg) || "com.android.browser".equals(pkg) || "org.mozilla.firefox".equals(pkg)) installWebViewBypass(appInfo.uid);
+            try { applyGuestConfiguration(gGuestFontScale, gGuestNight); } catch (Throwable ig) {}
+            if ("org.lineageos.jelly".equals(pkg) || "com.android.browser".equals(pkg) || "org.mozilla.firefox".equals(pkg) || "com.silver.aosptest".equals(pkg)) installWebViewBypass(appInfo.uid);
             // Make sure activity info carries our modified app info / data dir
             actInfo.applicationInfo = appInfo;
             java.lang.reflect.Field instF = atCls.getDeclaredField("mInstrumentation");
@@ -1957,9 +2111,20 @@ public class SystemServerProbe {
                 lp.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
                 lp.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
                 lp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+                lp.format = android.graphics.PixelFormat.TRANSLUCENT;
                 decor.setVisibility(android.view.View.VISIBLE);
                 wm.addView(decor, lp);
+                try {
+                    decor.setPivotX(620f);
+                    decor.setPivotY(1386f);
+                    decor.setAlpha(0f);
+                    decor.setScaleX(0.86f);
+                    decor.setScaleY(0.86f);
+                    gGuestAnimStarted = false;
+                } catch (Throwable ig) {}
+                try { repairLauncherWindowVisibility(); } catch (Throwable ig) {}
                 System.out.println("SystemServerProbe: GuestLaunch window added title=" + title);
+                scheduleGuestAppearWatch(pkg);
             } catch (Throwable tw) {
                 Throwable c = tw instanceof java.lang.reflect.InvocationTargetException && tw.getCause() != null ? tw.getCause() : tw;
                 System.out.println("SystemServerProbe: GuestLaunch window addView FAIL " + c);
@@ -2024,6 +2189,14 @@ public class SystemServerProbe {
             gGuestLaunchBusy = false;
         }
     }
+    static volatile Runnable gPendingGuestRemoval = null;
+    static volatile android.view.View gPendingGuestView = null;
+    static void flushPendingGuestRemoval() {
+        Runnable r = gPendingGuestRemoval;
+        gPendingGuestRemoval = null;
+        if (r != null) { try { r.run(); } catch (Throwable ig) {} }
+        gPendingGuestView = null;
+    }
     static void closeGuestActivity(boolean doPauseResume) {
         Object act = gGuestActivity;
         Object decor = gGuestDecor;
@@ -2031,11 +2204,37 @@ public class SystemServerProbe {
         System.out.println("SystemServerProbe: GuestLaunch close " + gGuestPkg + " activity=" + (act == null ? "null" : act.getClass().getSimpleName()));
         gGuestActivity = null;
         gGuestDecor = null;
+        gGuestAnimStarted = false;
+        try { repairLauncherWindowVisibility(); } catch (Throwable ig) {}
         try {
             if (act instanceof android.app.Activity) {
                 android.app.Activity a = (android.app.Activity) act;
+                final android.view.View dv = decor instanceof android.view.View ? (android.view.View) decor : null;
+                final android.view.WindowManager wm = a.getWindowManager();
+                if (dv != null && dv.isAttachedToWindow()) {
+                    try {
+                        dv.animate().cancel();
+                        dv.setPivotX(620f); dv.setPivotY(1386f);
+                        final Runnable rem = () -> { try { wm.removeViewImmediate(dv); } catch (Throwable ig) {} };
+                        gPendingGuestView = dv;
+                        gPendingGuestRemoval = rem;
+                        dv.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(200L)
+                                .setInterpolator(new android.view.animation.AccelerateInterpolator(1.4f))
+                                .withEndAction(() -> {
+                                    try { wm.removeViewImmediate(dv); } catch (Throwable ig) {}
+                                    if (gPendingGuestView == dv) { gPendingGuestView = null; gPendingGuestRemoval = null; }
+                                }).start();
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                            if (gPendingGuestView == dv) {
+                                try { dv.animate().cancel(); wm.removeViewImmediate(dv); } catch (Throwable ig) {}
+                                gPendingGuestView = null; gPendingGuestRemoval = null;
+                            }
+                        }, 650L);
+                    } catch (Throwable ig) { try { wm.removeViewImmediate(dv); } catch (Throwable ig2) {} }
+                } else if (dv != null) {
+                    try { wm.removeViewImmediate(dv); } catch (Throwable ig) {}
+                }
                 try { Object at = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null); java.lang.reflect.Field inf = Class.forName("android.app.ActivityThread").getDeclaredField("mInstrumentation"); inf.setAccessible(true); Object inst = inf.get(at); Class<?> instCls = Class.forName("android.app.Instrumentation"); for (String mn : new String[]{"callActivityOnPause", "callActivityOnStop", "callActivityOnDestroy"}) { try { java.lang.reflect.Method m = findMethodRecursive(instCls, mn, android.app.Activity.class); if (m != null) m.invoke(inst, a); } catch (Throwable ig) {} } } catch (Throwable ig) {}
-                try { if (decor instanceof android.view.View) a.getWindowManager().removeViewImmediate((android.view.View) decor); } catch (Throwable ig) { System.out.println("SystemServerProbe: GuestLaunch removeView FAIL " + ig); }
             }
         } catch (Throwable t) { System.out.println("SystemServerProbe: GuestLaunch close FAIL " + t); }
         gGuestPkg = "";
@@ -2440,6 +2639,8 @@ public class SystemServerProbe {
                 }, "silver-hot").start();
                 return;
             }
+            if (cmd.equals("shadeexp")) { System.out.println("SystemServerProbe: GuestCmd shadeexp"); tryDirectExpandMain(); return; }
+            if (cmd.equals("shadecol")) { System.out.println("SystemServerProbe: GuestCmd shadecol"); tryDirectCollapseMain(); return; }
             if (cmd.equals("openurl")) {
                 final String url = arg.trim();
                 new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
@@ -2535,7 +2736,13 @@ public class SystemServerProbe {
                     if (gGpuContainer != null && !gGpuDirect) gpuApplyReparent();
                     if (gGpuReceiverKeep != null) gpuSendRequest();
                     gpuApplyRect(false);
-                    if (gGpuDirect) gpuWatchWindows();
+                    if (gGpuDirect) {
+                        float sf = shadeExpandedFraction();
+                        if (sf > 0.001f) startShadeFastWatch();
+                        if (gShadeWasOpen && sf <= 0.001f) { gGpuWatchLast = 0; }
+                        gShadeWasOpen = sf > 0.001f;
+                        gpuWatchWindows();
+                    }
 
                     if (gGpuDirect && gGpuRoot != null) installNullSafeWrapper("notification", "android.app.INotificationManager");
                     long nowMs0 = android.os.SystemClock.uptimeMillis();
@@ -2548,13 +2755,14 @@ public class SystemServerProbe {
                     }
                     ensureProvisioned();
                 } catch (Throwable ig) {}
-                h.postDelayed(this, 250L);
+                h.postDelayed(this, 150L);
             }
         }, 1500L);
     }
     static void startLauncherInProcess() {
         gLauncherStartedMs = android.os.SystemClock.uptimeMillis();
         System.out.println("SystemServerProbe: Launcher3 start requested");
+        try { applyHostSettings(); applyGuestSettings(); } catch (Throwable ig) {}
         scheduleGuestCommand();
         gpuBridgeRegister();
         try { installVirtualKeyboardFix(); } catch (Throwable t) { }
@@ -2975,6 +3183,7 @@ public class SystemServerProbe {
     static int gInputLastType = -1;
     static int gInputDownX, gInputDownY;
     static boolean gInputDownShadeExpanded;
+    static volatile String gInputDownLauncherState = "";
     static volatile int gHostBattLevel = 80;
     static volatile int gHostBattStatus = 2;
     static volatile int gHostBattPlugged = 1;
@@ -4048,6 +4257,7 @@ public class SystemServerProbe {
         return null;
     }
     static void tryDirectExpandMain() {
+        startShadeFastWatch();
         try {
             System.out.println("SystemServerProbe: DirectExpand shadeCtrl=" + shadeObjName(gShadeController));
             if (gShadeController != null) {
@@ -4101,6 +4311,7 @@ public class SystemServerProbe {
                         Object r = m.invoke(gShadeController, args);
                         System.out.println("SystemServerProbe: DirectCollapse " + name + "/" + args.length + " -> " + r);
                         System.out.flush();
+                        scheduleShadeCloseWatch();
                         return;
                     } catch (Throwable t) {
                         System.out.println("SystemServerProbe: DirectCollapse " + name + " ERR " + t);
@@ -4109,6 +4320,7 @@ public class SystemServerProbe {
             }
             System.out.println("SystemServerProbe: DirectCollapse no method found");
             System.out.flush();
+            scheduleShadeCloseWatch();
         } catch (Throwable t) { System.out.println("SystemServerProbe: DirectCollapse FAIL " + t); }
     }
     static void prepareShadeForSwipe() {
@@ -4552,6 +4764,7 @@ public class SystemServerProbe {
                         gInputLastX = x; gInputLastY = y;
                         gInputDownX = x; gInputDownY = y;
                         gInputDownShadeExpanded = isShadeExpanded();
+                        gInputDownLauncherState = currentLauncherState();
                         if (gInputTarget != null) {
                             android.view.MotionEvent ev = android.view.MotionEvent.obtain(gInputDownTime, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0);
                             ev.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
@@ -4582,7 +4795,9 @@ public class SystemServerProbe {
                         }
                         boolean vertical = Math.abs(gdy) * 2 > Math.abs(gdx);
                         if (!gInputDownShadeExpanded) {
-                            boolean swipeOpen = vertical && gdy > 100;
+                            String lst0 = gInputDownLauncherState == null ? "" : gInputDownLauncherState;
+                            boolean homeOrApp = "ALL_APPS".equals(lst0) || "OVERVIEW".equals(lst0) || "OVERVIEW_MODAL_TASK".equals(lst0) || "EDIT_MODE".equals(lst0);
+                            boolean swipeOpen = vertical && gdy > 100 && !homeOrApp;
                             boolean tapStatusBar = Math.abs(gdy) < 60 && Math.abs(gdx) < 60 && gInputDownY < 84;
                             if (swipeOpen || tapStatusBar) {
                                 final android.os.Handler mh = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -4616,11 +4831,11 @@ public class SystemServerProbe {
                 try {
                     if (initMirrorBuffer() && gMirrorBuf.getInt(0x80000) != gMirrorBuf.getInt(0x80004)) {
                         h.post(() -> { try { processHostInput(); } catch (Throwable tt) {} });
-                        Thread.sleep(8);
+                        Thread.sleep(4);
                         continue;
                     }
                 } catch (Throwable ig) {}
-                try { Thread.sleep(6); } catch (InterruptedException ie) { return; }
+                try { Thread.sleep(2); } catch (InterruptedException ie) { return; }
             }
         }, "silver-input-poll");
         t.setDaemon(true);
@@ -5397,6 +5612,14 @@ public class SystemServerProbe {
             return realBinder;
         }
     }
+    static Object invokeHostPm(java.lang.reflect.Method m, Object[] a) {
+        try {
+            Object hpm = hostPackageManager();
+            if (hpm == null) return null;
+            java.lang.reflect.Method hm = hpm.getClass().getMethod(m.getName(), m.getParameterTypes());
+            return hm.invoke(hpm, a);
+        } catch (Throwable t) { return null; }
+    }
     static IBinder wrapPackageService(IBinder realBinder) {
         try {
             ClassLoader cl = Class.forName("android.content.pm.PackageManager").getClassLoader();
@@ -5439,9 +5662,22 @@ public class SystemServerProbe {
                 }
                 if (name.equals("asBinder")) return holder[0];
                 try {
-                    return m.invoke(real, a);
+                    Object r = m.invoke(real, a);
+                    if (r == null && (name.equals("getPackageInfo") || name.equals("getApplicationInfo") || name.equals("getActivityInfo") || name.equals("getPackageUid") || name.equals("getInstallerPackageName") || name.equals("getInstallSourceInfo"))) {
+                        Object hr = invokeHostPm(m, a);
+                        if (hr != null) return hr;
+                    }
+                    return r;
                 } catch (java.lang.reflect.InvocationTargetException ite) {
-                    throw ite.getCause();
+                    Throwable c = ite.getCause();
+                    if ((c instanceof android.content.pm.PackageManager.NameNotFoundException || c instanceof IllegalArgumentException)
+                            && (name.equals("getPackageInfo") || name.equals("getApplicationInfo") || name.equals("getActivityInfo") || name.equals("getInstallerPackageName") || name.equals("getInstallSourceInfo"))) {
+                        Object hr = invokeHostPm(m, a);
+                        try {
+                            return hr;
+                        } catch (Throwable ig) {}
+                    }
+                    throw c;
                 }
             });
             holder[0] = proxy;
@@ -5453,6 +5689,107 @@ public class SystemServerProbe {
             t.printStackTrace(System.out);
             return realBinder;
         }
+    }
+    static Object gFakeNetwork = null, gFakeCaps = null, gFakeLinkProps = null;
+    static Object fakeNetworkObject() {
+        if (gFakeNetwork != null) return gFakeNetwork;
+        try {
+            Class<?> nc = Class.forName("android.net.Network");
+            try {
+                java.lang.reflect.Constructor<?> c = nc.getConstructor(long.class); c.setAccessible(true);
+                gFakeNetwork = c.newInstance(Long.valueOf(100L));
+            } catch (Throwable t1) {
+                try {
+                    java.lang.reflect.Constructor<?> c = nc.getDeclaredConstructor(int.class); c.setAccessible(true);
+                    gFakeNetwork = c.newInstance(Integer.valueOf(100));
+                } catch (Throwable t2) {
+                    java.lang.reflect.Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe"); uf.setAccessible(true);
+                    Object u = uf.get(null);
+                    Object net = u.getClass().getMethod("allocateInstance", Class.class).invoke(u, nc);
+                    try { java.lang.reflect.Field f = nc.getDeclaredField("netId"); f.setAccessible(true); f.setInt(net, 100); } catch (Throwable ig) {}
+                    try { java.lang.reflect.Field f = nc.getDeclaredField("mNetworkHandle"); f.setAccessible(true); f.setLong(net, 100L); } catch (Throwable ig) {}
+                    gFakeNetwork = net;
+                }
+            }
+            System.out.println("SystemServerProbe: fake Network=" + gFakeNetwork);
+            return gFakeNetwork;
+        } catch (Throwable t) { System.out.println("SystemServerProbe: fake Network FAIL " + t); return null; }
+    }
+    static Object fakeNetworkCapabilities() {
+        if (gFakeCaps != null) return gFakeCaps;
+        try {
+            Class<?> nc = Class.forName("android.net.NetworkCapabilities");
+            Object caps = nc.getConstructor().newInstance();
+            nc.getMethod("addTransportType", int.class).invoke(caps, Integer.valueOf(nc.getField("TRANSPORT_WIFI").getInt(null)));
+            for (String cf : new String[]{"NET_CAPABILITY_INTERNET", "NET_CAPABILITY_VALIDATED", "NET_CAPABILITY_NOT_RESTRICTED", "NET_CAPABILITY_TRUSTED", "NET_CAPABILITY_NOT_VPN", "NET_CAPABILITY_NOT_ROAMING"}) {
+                try { nc.getMethod("addCapability", int.class).invoke(caps, Integer.valueOf(nc.getField(cf).getInt(null))); } catch (Throwable ig) {}
+            }
+            try { nc.getMethod("setLinkUpstreamBandwidthKbps", int.class).invoke(caps, Integer.valueOf(100000)); } catch (Throwable ig) {}
+            try { nc.getMethod("setLinkDownstreamBandwidthKbps", int.class).invoke(caps, Integer.valueOf(100000)); } catch (Throwable ig) {}
+            gFakeCaps = caps;
+            return caps;
+        } catch (Throwable t) { System.out.println("SystemServerProbe: fake NetworkCapabilities FAIL " + t); return null; }
+    }
+    static Object fakeLinkProperties() {
+        if (gFakeLinkProps != null) return gFakeLinkProps;
+        try {
+            Class<?> lc = Class.forName("android.net.LinkProperties");
+            Object lp = lc.getConstructor().newInstance();
+            lc.getMethod("setInterfaceName", String.class).invoke(lp, "wlan0");
+            try { lc.getMethod("addDnsServer", java.net.InetAddress.class).invoke(lp, java.net.InetAddress.getByName("8.8.8.8")); } catch (Throwable ig) {}
+            try { lc.getMethod("addDnsServer", java.net.InetAddress.class).invoke(lp, java.net.InetAddress.getByName("1.1.1.1")); } catch (Throwable ig) {}
+            gFakeLinkProps = lp;
+            return lp;
+        } catch (Throwable t) { System.out.println("SystemServerProbe: fake LinkProperties FAIL " + t); return null; }
+    }
+    static volatile int gConnectivityLogs = 0;
+    // Guest ConnectivityService has no real network (fake netd), so apps/WebView see "offline".
+    // Report a validated Wi-Fi network when the host internet toggle is on (raw sockets/DNS work then).
+    static IBinder wrapConnectivityService(IBinder realBinder) {
+        try {
+            ClassLoader cl = android.net.ConnectivityManager.class.getClassLoader();
+            Class<?> iface = Class.forName("android.net.IConnectivityManager", true, cl);
+            Class<?> stub = Class.forName("android.net.IConnectivityManager$Stub", true, cl);
+            String desc = (String) stub.getField("DESCRIPTOR").get(null);
+            Object real = stub.getMethod("asInterface", IBinder.class).invoke(null, realBinder);
+            final Object[] holder = new Object[1];
+            Object proxy = Proxy.newProxyInstance(cl, new Class<?>[]{IBinder.class, iface}, (p, m, a) -> {
+                if (m.getDeclaringClass() == IBinder.class) {
+                    String mn = m.getName();
+                    if (mn.equals("queryLocalInterface")) return (a != null && a.length == 1 && desc.equals(a[0])) ? p : null;
+                    if (mn.equals("getInterfaceDescriptor")) return desc;
+                    if (mn.equals("isBinderAlive") || mn.equals("pingBinder")) return Boolean.TRUE;
+                    if (mn.equals("linkToDeath") || mn.equals("unlinkToDeath")) return null;
+                    if (mn.equals("getExtension")) return null;
+                    try { return m.invoke(realBinder, a); } catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                }
+                String n = m.getName();
+                boolean online = gGuestInternetEnabled;
+                if (gConnectivityLogs < 40 && (n.startsWith("getActiveNetwork") || n.equals("getNetworkCapabilities") || n.equals("getLinkProperties") || n.startsWith("request") || n.startsWith("register"))) {
+                    gConnectivityLogs++;
+                    System.out.println("SystemServerProbe: Connectivity." + n + " online=" + online + " ret=" + m.getReturnType().getSimpleName());
+                }
+                if (n.equals("getActiveNetworkForUid") || n.equals("getActiveNetwork")) {
+                    return online ? fakeNetworkObject() : null;
+                }
+                if (n.equals("getNetworkCapabilities")) {
+                    return online ? fakeNetworkCapabilities() : null;
+                }
+                if (n.equals("getLinkProperties")) {
+                    return online ? fakeLinkProperties() : null;
+                }
+                if (n.equals("isActiveNetworkMetered")) return Boolean.FALSE;
+                if (n.equals("getRestrictBackgroundStatus")) return Integer.valueOf(1);
+                if (n.equals("checkIfNetworkAvailableForUid")) return Boolean.valueOf(online);
+                if (n.equals("getNetworkInfo") || n.equals("getNetworkInfoForUid")) return null;
+                try { return m.invoke(real, a); }
+                catch (java.lang.reflect.InvocationTargetException ite) { throw ite.getCause(); }
+                catch (Throwable t) { return null; }
+            });
+            holder[0] = proxy;
+            System.out.println("SystemServerProbe: wrapped connectivity service (fake validated wifi when internet toggle on)");
+            return (IBinder) proxy;
+        } catch (Throwable t) { System.out.println("SystemServerProbe: wrap connectivity FAIL " + t); return realBinder; }
     }
     static Object makeWebViewProviderResponse() {
         try {
@@ -6202,6 +6539,7 @@ public class SystemServerProbe {
                 if (key.equals("notification")) b = wrapNotificationService(b);
                 if (key.equals("clipboard")) b = wrapClipboardService(b);
                 if (key.equals("webviewupdate")) b = wrapWebViewUpdateService(b);
+                if (key.equals("connectivity")) b = wrapConnectivityService(b);
                 if (key.equals("input")) {
                     // Install the virtual -1 keyboard device as early as possible (before the guest
                     // android.display thread tries KeyCharacterMap.load(-1) during boot).

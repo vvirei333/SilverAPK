@@ -13,6 +13,11 @@
         <package android:name="com.android.chrome" />
         <package android:name="org.lineageos.jelly" />
         <package android:name="com.android.browser" />
+        <package android:name="com.silver.aosptest" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application

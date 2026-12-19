@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
     private val settingsRequest = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        HwuiHook.install()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33 &&
