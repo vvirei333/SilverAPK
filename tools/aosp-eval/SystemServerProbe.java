@@ -2706,6 +2706,13 @@ public class SystemServerProbe {
     static final java.util.Set<String> gFakeProviderLogged = new java.util.HashSet<>();
     static final java.util.Map<String, Object> gGuestProviderHolders = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.Map<String, Object> gGuestProviders = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<String, android.app.Service> gGuestServices = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<String, Integer> gGuestServiceStartIds = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<Object, String> gGuestServiceConnections = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Map<String, android.os.IBinder> gGuestServiceBinders = new java.util.concurrent.ConcurrentHashMap<>();
+    static final java.util.Set<String> gGuestServiceBindCreated = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    static final java.util.Set<String> gGuestServiceRebinds = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    static volatile Object gGuestServiceTestConnection;
     static final java.util.Map<String, String> gFakeSettings = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.concurrent.atomic.AtomicInteger gFakeProvLog = new java.util.concurrent.atomic.AtomicInteger();
     static String fakeSettingValue(String key) {
@@ -2902,6 +2909,200 @@ public class SystemServerProbe {
             c.printStackTrace(System.out);
             return null;
         }
+    }
+    static String guestServiceKey(android.content.ComponentName component) {
+        return component == null ? null : component.flattenToString();
+    }
+    static boolean calledFromGuestApk() {
+        if (guestPackages.isEmpty() || gGuestApps.isEmpty()) return false;
+        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+        for (StackTraceElement frame : frames) {
+            String className = frame.getClassName();
+            for (Map.Entry<String, Object[]> entry : gGuestApps.entrySet()) {
+                String packageName = entry.getKey();
+                if (!className.startsWith(packageName + ".")) continue;
+                Object[] runtime = entry.getValue();
+                ClassLoader loader = runtime == null || runtime.length == 0 ? null
+                        : (ClassLoader) getFieldRecursive(runtime[0], "mClassLoader");
+                if (loader == null) continue;
+                try {
+                    Class<?> caller = Class.forName(className, false, loader);
+                    if (caller.getClassLoader() == loader) return true;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+    static android.content.ComponentName guestServiceComponent(android.content.Intent intent) {
+        if (intent == null) return null;
+        android.content.ComponentName component = intent.getComponent();
+        if (component != null && guestPackages.containsKey(component.getPackageName())) return component;
+        return null;
+    }
+    static synchronized android.app.Service ensureGuestService(android.content.ComponentName component,
+            android.content.Intent intent) throws Exception {
+        String key = guestServiceKey(component);
+        android.app.Service existing = gGuestServices.get(key);
+        if (existing != null) return existing;
+        android.content.pm.ServiceInfo info = guestServiceInfo(component);
+        Object[] runtime = ensureGuestApplication(info.packageName, info.applicationInfo);
+        Object loadedApk = runtime[0];
+        android.app.Application app = (android.app.Application) runtime[1];
+        ClassLoader loader = (ClassLoader) getFieldRecursive(loadedApk, "mClassLoader");
+        if (loader == null) loader = app.getClass().getClassLoader();
+        Class<?> serviceClass = loader.loadClass(info.name);
+        Object factory = null;
+        try {
+            java.lang.reflect.Method getFactory = findMethodRecursive(loadedApk.getClass(), "getAppFactory");
+            if (getFactory != null) factory = getFactory.invoke(loadedApk);
+            if (factory == null) factory = getFieldRecursive(loadedApk, "mAppFactory");
+        } catch (Throwable ignored) {}
+        android.app.Service service;
+        if (factory != null) {
+            java.lang.reflect.Method instantiate = findMethodRecursive(factory.getClass(), "instantiateService",
+                    ClassLoader.class, String.class, android.content.Intent.class);
+            service = instantiate != null
+                    ? (android.app.Service) instantiate.invoke(factory, loader, info.name, intent)
+                    : (android.app.Service) serviceClass.getDeclaredConstructor().newInstance();
+        } else service = (android.app.Service) serviceClass.getDeclaredConstructor().newInstance();
+        Class<?> atClass = Class.forName("android.app.ActivityThread");
+        Object at = atClass.getMethod("currentActivityThread").invoke(null);
+        java.lang.reflect.Method makeBase = findMethodRecursive(serviceClass, "createServiceBaseContext", atClass,
+                Class.forName("android.app.LoadedApk"));
+        if (makeBase == null) makeBase = findMethodRecursive(android.app.Service.class, "createServiceBaseContext",
+                atClass, Class.forName("android.app.LoadedApk"));
+        if (makeBase == null) throw new NoSuchMethodException("Service.createServiceBaseContext");
+        makeBase.setAccessible(true);
+        android.content.Context serviceContext = (android.content.Context) makeBase.invoke(service, at, loadedApk);
+        java.lang.reflect.Method setOuter = findMethodRecursive(serviceContext.getClass(), "setOuterContext", Object.class);
+        if (setOuter != null) { setOuter.setAccessible(true); setOuter.invoke(serviceContext, service); }
+        java.lang.reflect.Method attach = findMethodRecursive(android.app.Service.class, "attach",
+                android.content.Context.class, atClass, String.class, android.os.IBinder.class,
+                android.app.Application.class, Object.class);
+        if (attach == null) throw new NoSuchMethodException("Service.attach");
+        attach.setAccessible(true);
+        android.os.IBinder token = new android.os.Binder();
+        Object activityManager = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null);
+        attach.invoke(service, serviceContext, at, info.name, token, app, activityManager);
+        service.onCreate();
+        android.app.Service raced = gGuestServices.putIfAbsent(key, service);
+        if (raced != null) return raced;
+        System.out.println("SystemServerProbe: guest service created component=" + component
+                + " app=" + info.packageName + " context=" + serviceContext.getClass().getSimpleName());
+        return service;
+    }
+    static boolean guestServiceHasConnections(String key) {
+        return gGuestServiceConnections.containsValue(key);
+    }
+    static void destroyGuestServiceIfIdle(String key) {
+        if (key == null || gGuestServiceStartIds.containsKey(key) || guestServiceHasConnections(key)) return;
+        android.app.Service service = gGuestServices.remove(key);
+        gGuestServiceBinders.remove(key);
+        gGuestServiceBindCreated.remove(key);
+        gGuestServiceRebinds.remove(key);
+        if (service != null) try {
+            service.onDestroy();
+            java.lang.reflect.Method cleanup = findMethodRecursive(android.app.Service.class, "detachAndCleanUp");
+            if (cleanup != null) cleanup.invoke(service);
+            System.out.println("SystemServerProbe: guest service destroyed component=" + key);
+        } catch (Throwable t) { System.out.println("SystemServerProbe: guest service onDestroy FAIL component=" + key + " :: " + t); }
+    }
+    static Object dispatchGuestService(String methodName, Object[] args, Class<?> returnType) {
+        android.content.Intent intent = null;
+        Object connection = null;
+        Class<?> connectionClass = null;
+        try { connectionClass = Class.forName("android.app.IServiceConnection"); } catch (Throwable ignored) {}
+        if (args != null) for (Object arg : args) {
+            if (arg instanceof android.content.Intent && intent == null) intent = (android.content.Intent) arg;
+            else if (arg != null && connectionClass != null && connectionClass.isInstance(arg)) connection = arg;
+        }
+        if (methodName.equals("unbindService") && args != null) {
+            for (Object arg : args) if (arg != null && gGuestServiceConnections.containsKey(arg)) {
+                String serviceKey = gGuestServiceConnections.remove(arg);
+                android.app.Service service = gGuestServices.get(serviceKey);
+                if (service != null && !guestServiceHasConnections(serviceKey)) try {
+                    boolean wantsRebind = service.onUnbind(new android.content.Intent());
+                    if (wantsRebind) gGuestServiceRebinds.add(serviceKey);
+                    else { gGuestServiceBindCreated.remove(serviceKey); gGuestServiceBinders.remove(serviceKey); }
+                } catch (Throwable t) { System.out.println("SystemServerProbe: guest service onUnbind FAIL component=" + serviceKey + " :: " + t); }
+                System.out.println("SystemServerProbe: guest service unbound component=" + serviceKey);
+                destroyGuestServiceIfIdle(serviceKey);
+                return Boolean.TRUE;
+            }
+            return null;
+        }
+        android.content.ComponentName component = guestServiceComponent(intent);
+        if (component == null) return null;
+        String key = guestServiceKey(component);
+        try {
+            if (methodName.equals("startService") || methodName.equals("startForegroundService")) {
+                android.app.Service service = ensureGuestService(component, intent);
+                int startId = gGuestServiceStartIds.merge(key, Integer.valueOf(1), (oldValue, one) -> Integer.valueOf(oldValue + 1)).intValue();
+                try { intent.setExtrasClassLoader(service.getClassLoader()); } catch (Throwable ignored) {}
+                int result = service.onStartCommand(intent, 0, startId);
+                System.out.println("SystemServerProbe: guest service started component=" + component + " startId=" + startId + " result=" + result);
+                return component;
+            }
+            if (methodName.equals("stopService")) {
+                boolean wasStarted = gGuestServiceStartIds.remove(key) != null;
+                destroyGuestServiceIfIdle(key);
+                System.out.println("SystemServerProbe: guest service stopped component=" + component + " wasStarted=" + wasStarted);
+                return Integer.valueOf(wasStarted ? 1 : 0);
+            }
+            if (methodName.equals("bindService") || methodName.equals("bindServiceInstance")
+                    || methodName.equals("bindIsolatedService")) {
+                android.app.Service service = ensureGuestService(component, intent);
+                android.os.IBinder binder;
+                if (gGuestServiceBindCreated.contains(key)) {
+                    if (gGuestServiceRebinds.remove(key)) service.onRebind(intent);
+                    binder = gGuestServiceBinders.get(key);
+                } else {
+                    binder = service.onBind(intent);
+                    if (binder != null) gGuestServiceBinders.put(key, binder);
+                    gGuestServiceBindCreated.add(key);
+                }
+                if (connection != null) {
+                    java.lang.reflect.Method connected = null;
+                    try { connected = connectionClass.getMethod("connected", android.content.ComponentName.class,
+                            android.os.IBinder.class, boolean.class); } catch (Throwable ignored) {}
+                    if (connected == null && connectionClass != null) {
+                        for (java.lang.reflect.Method candidate : connectionClass.getDeclaredMethods())
+                            if ("connected".equals(candidate.getName()) && (candidate.getParameterTypes().length == 3
+                                    || candidate.getParameterTypes().length == 4)) { connected = candidate; break; }
+                    }
+                    if (connected == null) {
+                        for (java.lang.reflect.Method candidate : connection.getClass().getMethods())
+                            if ("connected".equals(candidate.getName()) && (candidate.getParameterTypes().length == 3
+                                    || candidate.getParameterTypes().length == 4)) { connected = candidate; break; }
+                    }
+                    if (connected == null) connected = findMethodRecursive(connection.getClass(), "connected",
+                            android.content.ComponentName.class, android.os.IBinder.class, boolean.class);
+                    if (connected != null) {
+                        connected.setAccessible(true);
+                        if (connected.getParameterTypes().length == 4)
+                            connected.invoke(connection, component, binder, null, Boolean.FALSE);
+                        else connected.invoke(connection, component, binder, Boolean.FALSE);
+                        gGuestServiceConnections.put(connection, key);
+                    } else {
+                        java.lang.reflect.Method[] candidates = connectionClass == null ? new java.lang.reflect.Method[0] : connectionClass.getMethods();
+                        System.out.println("SystemServerProbe: IServiceConnection lookup FAIL type=" + connection.getClass().getName()
+                                + " iface=" + connectionClass + " methods=" + java.util.Arrays.toString(candidates));
+                        throw new NoSuchMethodException("IServiceConnection.connected");
+                    }
+                }
+                System.out.println("SystemServerProbe: guest service bound component=" + component + " binder=" + (binder != null));
+                if (returnType == boolean.class) return Boolean.TRUE;
+                return Integer.valueOf(1);
+            }
+        } catch (Throwable t) {
+            Throwable cause = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t;
+            System.out.println("SystemServerProbe: guest service " + methodName + " FAIL component=" + component + " :: " + cause);
+            cause.printStackTrace(System.out);
+            if (returnType == boolean.class) return Boolean.FALSE;
+            if (returnType == int.class) return Integer.valueOf(0);
+            return null;
+        }
+        return null;
     }
     static Object gPowerKeepAliveLoggedPlaceholder;
     static boolean gPowerKeepAliveLogged = false;
@@ -3123,6 +3324,47 @@ public class SystemServerProbe {
             }
             if (cmd.equals("tap")) { guestCmdTap(arg, false); final String a2 = arg; new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> guestCmdTap(a2, true), 50L); return; }
             if (cmd.equals("launch")) { System.out.println("SystemServerProbe: GuestCmd launch " + arg + " -> " + launchGuestActivity(arg, null)); return; }
+            if (cmd.equals("service")) {
+                String[] parts = arg.split("\\s+", 2);
+                String spec = parts.length > 0 ? parts[0] : "";
+                String action = parts.length > 1 ? parts[1].trim().toLowerCase(java.util.Locale.ROOT) : "start";
+                android.content.ComponentName serviceComponent = android.content.ComponentName.unflattenFromString(spec);
+                if (serviceComponent == null || !guestPackages.containsKey(serviceComponent.getPackageName())) {
+                    System.out.println("SystemServerProbe: GuestCmd service invalid guest component=" + spec); return;
+                }
+                android.content.Intent serviceIntent = new android.content.Intent().setComponent(serviceComponent);
+                String method = "start".equals(action) ? "startService"
+                        : "bind".equals(action) ? "bindService" : "stop".equals(action) ? "stopService"
+                        : "unbind".equals(action) ? "unbindService" : null;
+                if (method == null) { System.out.println("SystemServerProbe: GuestCmd service unknown action=" + action); return; }
+                Object connection = null;
+                if ("bindService".equals(method)) {
+                    Class<?> connectionIface = Class.forName("android.app.IServiceConnection");
+                    connection = Proxy.newProxyInstance(connectionIface.getClassLoader(), new Class<?>[]{connectionIface},
+                            (proxy, callback, callbackArgs) -> {
+                                if ("hashCode".equals(callback.getName())) return Integer.valueOf(System.identityHashCode(proxy));
+                                if ("equals".equals(callback.getName())) return Boolean.valueOf(callbackArgs != null && callbackArgs.length > 0 && proxy == callbackArgs[0]);
+                                if ("toString".equals(callback.getName())) return "GuestServiceConnectionSmoke";
+                                if ("connected".equals(callback.getName()))
+                                    System.out.println("SystemServerProbe: GuestCmd IServiceConnection.connected component="
+                                            + (callbackArgs == null ? null : callbackArgs[0]) + " binder="
+                                            + (callbackArgs == null ? null : callbackArgs[1]));
+                                return null;
+                            });
+                }
+                Object result = dispatchGuestService(method,
+                        "unbindService".equals(method) ? new Object[]{gGuestServiceTestConnection}
+                                : "bindService".equals(method) ? new Object[]{serviceIntent, connection} : new Object[]{serviceIntent},
+                        "stopService".equals(method) ? int.class : "bindService".equals(method) ? int.class
+                                : "unbindService".equals(method) ? boolean.class : android.content.ComponentName.class);
+                if ("bindService".equals(method)) {
+                    gGuestServiceTestConnection = connection;
+                    Object unbound = dispatchGuestService("unbindService", new Object[]{connection}, boolean.class);
+                    System.out.println("SystemServerProbe: GuestCmd service unbind callback result=" + unbound);
+                }
+                System.out.println("SystemServerProbe: GuestCmd service action=" + action + " component=" + serviceComponent + " result=" + result);
+                return;
+            }
             if (cmd.equals("close")) { closeGuestActivity(false); return; }
             if (cmd.equals("back")) { guestNavBack(); return; }
             if (cmd.equals("home")) { guestNavHome(); return; }
@@ -6810,6 +7052,19 @@ public class SystemServerProbe {
                     if (m.getReturnType() == boolean.class) return Boolean.TRUE;
                     if (m.getReturnType() == int.class) return Integer.valueOf(0);
                     if (m.getReturnType() == void.class) return null;
+                }
+                if (name.equals("startService") || name.equals("startForegroundService")
+                        || name.equals("stopService") || name.equals("bindService")
+                        || name.equals("bindServiceInstance") || name.equals("bindIsolatedService")) {
+                    android.content.Intent serviceIntent = null;
+                    if (a != null) for (Object arg : a)
+                        if (arg instanceof android.content.Intent) { serviceIntent = (android.content.Intent) arg; break; }
+                    if (guestServiceComponent(serviceIntent) != null && calledFromGuestApk())
+                        return dispatchGuestService(name, a, m.getReturnType());
+                }
+                if (name.equals("unbindService")) {
+                    Object unbound = dispatchGuestService(name, a, m.getReturnType());
+                    if (unbound != null) return unbound;
                 }
                 if (m.getReturnType() == int.class && name.contains("Permission") && (name.startsWith("check") || name.startsWith("Check"))) {
                     return Integer.valueOf(0);
