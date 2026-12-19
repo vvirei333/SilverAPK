@@ -351,12 +351,17 @@ object NativeRuntime {
                     "/apex/com.android.virt/javalib/service-virtualization.jar",
                 ).joinToString(":")
                 runCatching { File(files, "root/sfs/guest-ready").delete() }
-                val builder = ProcessBuilder(
+                val ramMb = GuestSettings.ramMb(context.applicationContext)
+                GuestSettings.write(context.applicationContext)
+                val probeCmd = mutableListOf(
                     "/system/bin/app_process64",
                     "-Xhidden-api-policy:disabled",
-                    "/system/bin",
-                    "SystemServerProbe",
                 )
+                if (ramMb > 0) probeCmd.add("-Xmx${ramMb}m")
+                probeCmd.add("/system/bin")
+                probeCmd.add("SystemServerProbe")
+                if (ramMb > 0) append("aosp: guest RAM limit -Xmx${ramMb}m")
+                val builder = ProcessBuilder(probeCmd)
                     .directory(files)
                     .redirectErrorStream(true)
                 val env = builder.environment()

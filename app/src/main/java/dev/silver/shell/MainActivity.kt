@@ -80,6 +80,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val commandRequest = mutableStateOf<String?>(null)
+    private val settingsRequest = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -93,6 +94,7 @@ class MainActivity : ComponentActivity() {
         val autostart = intent?.getBooleanExtra("autostart", false) == true
         val initialDisplayFullscreen = intent?.getBooleanExtra("display_fullscreen", false) == true
         val initialAosp = intent?.getBooleanExtra("aosp", false) == true
+        settingsRequest.value = intent?.getBooleanExtra("settings", false) == true
         commandRequest.value = intent?.getStringExtra("command")
         val initialCommand = commandRequest.value
         val exportAfterStart = intent?.getBooleanExtra("export_log", false) == true
@@ -115,6 +117,7 @@ class MainActivity : ComponentActivity() {
                     exportAfterStart = exportAfterStart,
                     initialDisplayFullscreen = initialDisplayFullscreen,
                     initialAosp = initialAosp,
+                    settingsRequest = settingsRequest.value,
                 )
             }
         }
@@ -143,6 +146,7 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra("autostart", false) && !NativeRuntime.running.value) {
             NativeRuntime.start(applicationContext)
         }
+        if (intent.getBooleanExtra("settings", false)) settingsRequest.value = true
         intent.getStringExtra("command")?.let { command ->
             if (NativeRuntime.running.value) {
                 NativeRuntime.send(command)
@@ -166,6 +170,7 @@ fun ShellScreen(
     exportAfterStart: Boolean = false,
     initialDisplayFullscreen: Boolean = false,
     initialAosp: Boolean = false,
+    settingsRequest: Boolean = false,
 ) {
     val context = LocalContext.current
     val running by NativeRuntime.running.collectAsStateWithLifecycle()
@@ -238,45 +243,24 @@ fun ShellScreen(
         }
     }
 
-    var displayFullscreen by rememberSaveable { mutableStateOf(initialDisplayFullscreen) }
-    val hostActivity = context as? Activity
-    BackHandler(enabled = displayFullscreen) { displayFullscreen = false }
-    LaunchedEffect(initialAosp) {
-        if (initialAosp) {
-            NativeRuntime.startAosp(context)
-            displayFullscreen = true
-        }
-    }
-    LaunchedEffect(displayFullscreen) {
-        val window = hostActivity?.window ?: return@LaunchedEffect
-        WindowCompat.setDecorFitsSystemWindows(window, !displayFullscreen)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        if (displayFullscreen) {
-            if (Build.VERSION.SDK_INT >= 28) {
-                window.attributes = window.attributes.apply {
-                    layoutInDisplayCutoutMode =
-                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                }
-            }
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        }
-    }
-    if (displayFullscreen) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black),
-        ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx -> HostSurfaceView(ctx).apply { onFullToggle = { displayFullscreen = false } } },
+    val openGuestWindow: () -> Unit = {
+        runCatching {
+            context.startActivity(
+                Intent(context, GuestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }
+    }
+    LaunchedEffect(Unit) { GuestSettings.write(context) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(settingsRequest) { if (settingsRequest) showSettings = true }
+    BackHandler(enabled = showSettings) { showSettings = false }
+    if (showSettings) {
+        GuestSettingsScreen(onBack = { showSettings = false })
         return
+    }
+    LaunchedEffect(initialAosp, initialDisplayFullscreen) {
+        if (initialAosp) NativeRuntime.startAosp(context)
+        if (initialAosp || initialDisplayFullscreen) openGuestWindow()
     }
 
     Scaffold(
@@ -292,6 +276,11 @@ fun ShellScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                },
+                actions = {
+                    TextButton(onClick = { showSettings = true }) {
+                        Text("Settings")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -438,7 +427,7 @@ fun ShellScreen(
                         Button(
                             onClick = {
                                 NativeRuntime.startAosp(context)
-                                displayFullscreen = true
+                                openGuestWindow()
                             },
                             enabled = !aospRunning,
                         ) {
@@ -463,13 +452,13 @@ fun ShellScreen(
                     ) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
-                            factory = { ctx -> HostSurfaceView(ctx).apply { onFullToggle = { displayFullscreen = true } } },
+                            factory = { ctx -> HostSurfaceView(ctx).apply { onFullToggle = { openGuestWindow() } } },
                         )
                         // PiP overlay: guest keeps running while fullscreen is off; tap preview to expand.
                         Box(
                             modifier = Modifier
                                 .matchParentSize()
-                                .clickable { displayFullscreen = true },
+                                .clickable { openGuestWindow() },
                         )
                         Text(
                             "PiP · tap to fullscreen",
@@ -483,10 +472,10 @@ fun ShellScreen(
                         )
                     }
                     TextButton(
-                        onClick = { displayFullscreen = true },
+                        onClick = { openGuestWindow() },
                         modifier = Modifier.padding(horizontal = 8.dp),
                     ) {
-                        Text("Fullscreen display")
+                        Text("Open guest window")
                     }
                 }
             }

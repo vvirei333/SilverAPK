@@ -229,6 +229,39 @@ public class SystemServerProbe {
             applyGuestConfiguration(fontScale, night);
         } catch (Throwable t) { System.out.println("SystemServerProbe: HostSettings FAIL " + t); }
     }
+    // Host control-window settings for the guest (internet/bluetooth/other overrides).
+    static String gGuestSettingsApplied = "";
+    static void applyGuestSettings() {
+        try {
+            java.io.File f = gpuStateFile("guest-settings.txt");
+            if (!f.isFile()) return;
+            String txt = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            StringBuilder sb = new StringBuilder();
+            for (String line : txt.split("\n")) {
+                int e = line.indexOf('=');
+                if (e <= 0) continue;
+                String k = line.substring(0, e).trim(), v = line.substring(e + 1).trim();
+                if (k.isEmpty()) continue;
+                if (k.equals("internet")) {
+                    boolean on = v.equals("1");
+                    gFakeSettings.put("wifi_on", on ? "1" : "0");
+                    gFakeSettings.put("mobile_data", on ? "1" : "0");
+                    gFakeSettings.put("airplane_mode_on", on ? "0" : "1");
+                } else if (k.equals("bluetooth")) {
+                    gFakeSettings.put("bluetooth_on", v.equals("1") ? "1" : "0");
+                } else if (k.equals("ram_mb")) {
+                    // applied by the host process when (re)starting the probe
+                } else {
+                    gFakeSettings.put(k, v);
+                }
+                sb.append(k).append('=').append(v).append(' ');
+            }
+            if (!txt.equals(gGuestSettingsApplied)) {
+                gGuestSettingsApplied = txt;
+                System.out.println("SystemServerProbe: GuestSettings applied " + sb);
+            }
+        } catch (Throwable t) { System.out.println("SystemServerProbe: GuestSettings FAIL " + t); }
+    }
     static float gGuestFontScale = 1f;
     static int gGuestNight = -1;
     static void applyGuestConfiguration(float fontScale, int night) {
@@ -2281,6 +2314,27 @@ public class SystemServerProbe {
                 }, "silver-hot").start();
                 return;
             }
+            if (cmd.equals("nettest")) {
+                final String target = arg.trim();
+                new Thread(() -> {
+                    try {
+                        String a = target.isEmpty() ? "example.com:443" : target;
+                        String host = a; int port = 443;
+                        int c = a.lastIndexOf(':');
+                        if (c > 0) { host = a.substring(0, c); port = Integer.parseInt(a.substring(c + 1)); }
+                        long t0 = System.currentTimeMillis();
+                        java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(host);
+                        System.out.println("SystemServerProbe: NetTest dns " + host + " -> " + java.util.Arrays.toString(addrs) + " ms=" + (System.currentTimeMillis() - t0));
+                        java.net.Socket s = new java.net.Socket();
+                        s.connect(new java.net.InetSocketAddress(addrs[0], port), 5000);
+                        System.out.println("SystemServerProbe: NetTest connect " + addrs[0] + ":" + port + " OK ms=" + (System.currentTimeMillis() - t0));
+                        s.close();
+                    } catch (Throwable t) {
+                        System.out.println("SystemServerProbe: NetTest FAIL " + t);
+                    }
+                }, "silver-nettest").start();
+                return;
+            }
             if (cmd.equals("gpuleaf")) { gpuLeafDiag(arg); return; }
             if (cmd.equals("gpureg")) { gGpuReceiverRegistered = false; gpuBridgeRegister(true); return; }
             if (cmd.equals("gpu")) { System.out.println("SystemServerProbe: GuestCmd gpu container=" + gGpuContainer + " root=" + gGpuRoot + " direct=" + gGpuDirect + " -> " + gpuApplyReparent()); return; }
@@ -2328,6 +2382,17 @@ public class SystemServerProbe {
                     }
                 } catch (Throwable t) { System.out.println("SystemServerProbe: GuestCmd poll FAIL " + t); }
                 try {
+                    try {
+                        java.io.File grst = gpuStateFile("gpu-reset");
+                        if (grst.exists()) {
+                            grst.delete();
+                            gGpuContainer = null;
+                            gGpuDirect = false;
+                            gGpuRequestNs = 0;
+                            gpuStateFile("gpu-active").delete();
+                            System.out.println("SystemServerProbe: GPU-bridge reset requested by host; re-requesting container");
+                        }
+                    } catch (Throwable ig) {}
                     if (gGpuContainer != null && !gGpuDirect) gpuApplyReparent();
                     if (gGpuReceiverKeep != null) gpuSendRequest();
                     gpuApplyRect(false);
@@ -2340,6 +2405,7 @@ public class SystemServerProbe {
                         stopBiometricLoops();
                         installHwServiceFilter();
                         applyHostSettings();
+                        applyGuestSettings();
                     }
                     ensureProvisioned();
                 } catch (Throwable ig) {}

@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Parcelable
 import android.view.View
+import java.io.File
 import java.lang.ref.WeakReference
 
 /**
@@ -28,6 +29,7 @@ object GpuBridge {
     private const val LAYER_NAME = "silver-guest-root"
 
     @Volatile var enabled = false
+    @Volatile private var activeView: View? = null
     private var container: Any? = null
     private var exempted = false
     private var hostView = WeakReference<View>(null)
@@ -48,6 +50,7 @@ object GpuBridge {
     fun init(context: Context, view: View) {
         hostView = WeakReference(view)
         if (receiver != null) return
+        val appCtx = context.applicationContext
         val r = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {
                 val cb = runCatching {
@@ -71,9 +74,40 @@ object GpuBridge {
         }
         val filter = IntentFilter(ACTION_REQUEST)
         val flags = if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_EXPORTED else 0
-        runCatching { context.registerReceiver(r, filter, flags) }
+        runCatching { appCtx.registerReceiver(r, filter, flags) }
             .onFailure { NativeRuntime.append("aosp: GPU-bridge receiver register FAIL $it") }
         receiver = r
+    }
+
+    /**
+     * Called when a host view gets a live surface (window becomes visible). The probe is asked to
+     * drop its old container and re-request one, so the guest tree follows the visible window
+     * (guest window <-> control window PiP preview).
+     */
+    fun activate(view: View) {
+        val ctx = view.context.applicationContext
+        init(ctx, view)
+        if (activeView === view && container != null && windowLayer != null) return
+        activeView = view
+        hostView = WeakReference(view)
+        container = null
+        windowLayer = null
+        runCatching {
+            val sfs = File(ctx.filesDir, "root/sfs").apply { mkdirs() }
+            File(sfs, "gpu-reset").writeText("${System.currentTimeMillis()}\n")
+        }
+    }
+
+    fun isActive(view: View): Boolean = activeView === view
+
+    /** Called when the host view becomes hidden; the next visible view will call activate(). */
+    fun deactivate(view: View) {
+        if (activeView === view) activeView = null
+        if (hostView.get() === view) {
+            hostView = WeakReference(null)
+            container = null
+            windowLayer = null
+        }
     }
 
     private fun windowSurfaceControl(view: View): Any? {

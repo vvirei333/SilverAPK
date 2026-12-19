@@ -257,7 +257,6 @@ class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Ca
         addView(overlaySurfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         gpuDirect = !File(sfs, "gpu-off").exists()
         GpuBridge.enabled = gpuDirect
-        if (gpuDirect) post { GpuBridge.init(context, this) }
         isClickable = true
         isFocusable = true
         runCatching {
@@ -288,7 +287,36 @@ class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Ca
         }.onFailure { baseWallpaperDirty = true }
     }
 
+    private fun activateGpu() {
+        if (!gpuDirect) return
+        GpuBridge.activate(this)
+        baseWallpaperDirty = true
+        post { if (gpuDirect && GpuBridge.isActive(this)) writeGpuRect() }
+    }
+
+    private fun deactivateGpu() {
+        if (gpuDirect) GpuBridge.deactivate(this)
+    }
+
+    private fun writeGpuRect() {
+        if (!gpuDirect || guestSurfaceView.width <= 0) return
+        runCatching {
+            val loc = IntArray(2)
+            guestSurfaceView.getLocationInWindow(loc)
+            val txt = "${loc[0]} ${loc[1]} ${guestSurfaceView.width} ${guestSurfaceView.height}\n"
+            if (gpuRectFile.takeIf { it.exists() }?.readText() != txt) gpuRectFile.writeText(txt)
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (!gpuDirect) return
+        if (visibility == android.view.View.VISIBLE && isAttachedToWindow) activateGpu()
+        else if (visibility != android.view.View.VISIBLE) deactivateGpu()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (windowVisibility == android.view.View.VISIBLE || isShown) activateGpu()
         running = true
         renderThread = Thread({ renderLoop(holder) }, "silver-host-surface").also {
             it.isDaemon = true
@@ -304,16 +332,13 @@ class HostSurfaceView(context: Context) : FrameLayout(context), SurfaceHolder.Ca
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
-        if (!gpuDirect || guestSurfaceView.width <= 0) return
-        runCatching {
-            val loc = IntArray(2)
-            guestSurfaceView.getLocationInWindow(loc)
-            val txt = "${loc[0]} ${loc[1]} ${guestSurfaceView.width} ${guestSurfaceView.height}\n"
-            if (gpuRectFile.takeIf { it.exists() }?.readText() != txt) gpuRectFile.writeText(txt)
-        }
+        // Only the currently visible host view may drive the guest rect (control PiP vs guest window).
+        if (!gpuDirect || !GpuBridge.isActive(this)) return
+        writeGpuRect()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        deactivateGpu()
         running = false
         gpuActive = false
         runCatching { renderThread?.join(500) }
